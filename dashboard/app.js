@@ -28,12 +28,13 @@
   }
   // The model in one function: the page recomputes a row from the snapshot figures and checks the
   // number board.json carries, so the page's code and the board's data are visibly the same arithmetic.
-  function impliedOf(row, model) {
-    var growth = Math.min(model.growth_cap, Math.max(model.growth_floor, row.change_7d === null || row.change_7d === undefined ? 0 : row.change_7d));
-    var growthMult = 1 + (growth / 100) * model.growth_weight;
-    var age = row.age_days === null || row.age_days === undefined ? model.unknown_age_days : row.age_days;
-    var maturity = model.maturity_floor + (Math.min(Math.max(age, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-    return Math.max(1, Math.round(row.tvl_usd * model.base_multiple * growthMult * maturity));
+  // implied = round(tvl x exp(slope x ln(tvl) + intercept) x odds), the size curve times launch odds.
+  function impliedOf(row, model, stats) {
+    var slope = stats ? stats.slope : -0.25;
+    var intercept = stats ? stats.intercept : 0.4;
+    var fitted = intercept + slope * Math.log(Math.max(row.tvl_usd, 1));
+    var odds = row.odds === null || row.odds === undefined ? 1 : row.odds;
+    return Math.max(1, Math.round(Math.exp(fitted) * row.tvl_usd * odds));
   }
 
   function el(tag, attrs) {
@@ -140,7 +141,8 @@
       var av, bv;
       if (key === 'name') { av = a.name.toLowerCase(); bv = b.name.toLowerCase(); }
       else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
-      else if (key === 'growth') { av = a.change_7d === null ? -Infinity : a.change_7d; bv = b.change_7d === null ? -Infinity : b.change_7d; }
+      else if (key === 'odds') { av = a.odds; bv = b.odds; }
+      else if (key === 'rank') { av = a.rank_low; bv = b.rank_low; }
       else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
       else { av = a.implied_value_usd; bv = b.implied_value_usd; }
       if (av < bv) return -state.dir;
@@ -161,16 +163,17 @@
   }
 
   function lede() {
+    var s = DATA.stats || {};
     return el('section', { class: 'lede' },
       el('div', null,
-        el('h1', { text: DATA.watchlist_size + ' watchlist protocols, ranked by implied value' }),
-        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' pre-token protocols below that floor. Implied value is a model, not a promise.' })
+        el('h1', { text: DATA.watchlist_size + ' watchlist protocols, ranked by expected value' }),
+        el('p', { text: 'The watchlist is the floor: every protocol with at least $' + Math.round(DATA.floor_usd / 1e6) + 'M of TVL and no token on record. The early radar adds ' + DATA.early_size + ' pre-token protocols picked for expected value \u2014 a size curve fitted on ' + (s.n_fit || 0) + ' live tokens sets each one\u2019s implied market cap, peer-group launch odds discount it, and the board ranks the product. Implied value is a model, not a promise.' })
       ),
       el('div', { class: 'facts' },
         el('div', { class: 'fact' }, el('span', { text: 'Watchlist covered' }), el('b', { text: DATA.watchlist_size + ' / ' + DATA.watchlist_size })),
         el('div', { class: 'fact' }, el('span', { text: 'Pre-token rows scored' }), el('b', { text: String(DATA.board_size) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Early rows below the floor' }), el('b', { text: String(DATA.early_size) })),
-        el('div', { class: 'fact' }, el('span', { text: 'Live-token protocols set aside' }), el('b', { text: String(DATA.live_size) }))
+        el('div', { class: 'fact' }, el('span', { text: 'Early rows added' }), el('b', { text: String(DATA.early_size) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Already trading (set aside)' }), el('b', { text: String(s.already_trading !== undefined ? s.already_trading : DATA.live_size) }))
       )
     );
   }
@@ -215,8 +218,7 @@
     var max = list[0].implied_value_usd || 1;
     var tbody = el('tbody');
     list.forEach(function (r) {
-      var growth = r.change_7d === null ? 'n/a' : fmtPct(r.change_7d);
-      var growthClass = r.change_7d === null ? '' : r.change_7d >= 0 ? 'pos' : 'neg';
+      var oddsPct = Math.round(r.odds * 100) + '%';
       var tr = el('tr', {
         'data-selected': state.selected === r.slug ? 'true' : 'false',
         tabindex: '0',
@@ -229,12 +231,13 @@
           el('span', { class: 'sub', text: (r.category || 'Other') + ' on ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') : 'an unnamed chain') })
         )),
         el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
-        el('td', { class: 'num ' + growthClass, text: growth }),
         el('td', { class: 'num', text: fmtAge(r.age_days) }),
+        el('td', { class: 'num', text: oddsPct }),
         el('td', null, el('div', { class: 'implied' },
           el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
           el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
         )),
+        el('td', { class: 'num', text: r.rank_low + '-' + r.rank_high }),
         el('td', null, el('span', { class: 'status', text: 'no token' }))
       );
       tbody.appendChild(tr);
@@ -242,14 +245,15 @@
     return el('div', { class: 'panel' },
       el('div', { class: 'table-wrap' },
         el('table', null,
-          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest implied value first. Select a row for its model and farm plan.' }),
+          el('caption', { class: 'sub', text: 'Pre-token protocols, strongest expected value first: the size curve\u2019s implied market cap times the peer group\u2019s launch odds. Select a row for its model and farm plan.' }),
           el('thead', null, el('tr', null,
             sortHeader('implied', 'Rank'),
             sortHeader('name', 'Protocol'),
             sortHeader('tvl', 'TVL'),
-            sortHeader('growth', '7d'),
             sortHeader('age', 'Age'),
-            sortHeader('implied', 'Implied value'),
+            sortHeader('odds', 'Launch odds'),
+            sortHeader('implied', 'Expected value'),
+            sortHeader('rank', 'Rank range'),
             el('th', { scope: 'col', text: 'Token' })
           )),
           tbody
@@ -283,13 +287,25 @@
 
   function modelPanel() {
     var m = DATA.model;
+    var s = DATA.stats || {};
     return el('section', { class: 'panel model' },
-      el('h2', { text: 'How implied value is computed' }),
+      el('h2', { text: 'How expected value is computed' }),
       el('p', { class: 'sub', text: 'Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand-picked.' }),
       el('div', { class: 'formula' },
-        'implied = round( tvl_usd x ' + m.base_multiple + ' x (1 + clamp(change_7d, ' + m.growth_floor + ', ' + m.growth_cap + ') / 100 x ' + m.growth_weight + ') x (' + m.maturity_floor + ' + min(age_days, ' + m.maturity_days + ') / ' + m.maturity_days + ' x ' + m.maturity_range + ') )'
+        'implied = round( tvl_usd x exp(' + s.intercept + ' + ' + s.slope + ' x ln(tvl_usd)) x odds )'
       ),
-      el('p', { class: 'sub', text: 'TVL and seven-day growth come from the snapshot. Age is the time since the protocol was first listed, the best record of how long it has run with no token; an unlisted age uses ' + m.unknown_age_days + ' days. The early radar is every pre-token protocol below the watchlist floor, by TVL, and the live-token protocols are set aside with their market caps shown.' })
+      el('p', { class: 'sub', text: 'The size curve is a Huber-robust regression of log(mcap/tvl) on log(tvl) over the ' + s.n_fit + ' live-token protocols with a market cap (log ratios winsorized at the ' + (m.winsor_pct || 1) + 'st/99th percentile), so small protocols\u2019 higher multiples are priced and one mispriced token cannot drag the line. Launch odds come from category \u00d7 TVL-bucket peer groups: the Laplace-smoothed share of peers already tokened, blended on the logit scale with an age decay (half-life ' + (m.age_half_life_days || 540) + ' days; young = likelier) and 7-day TVL freshness.' }),
+      el('div', { class: 'facts' },
+        el('div', { class: 'fact' }, el('span', { text: 'Slope (log-log)' }), el('b', { text: String(s.slope) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Intercept' }), el('b', { text: String(s.intercept) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Fit R\u00b2' }), el('b', { text: String(s.r_squared) })),
+        el('div', { class: 'fact' }, el('span', { text: 'n fit' }), el('b', { text: String(s.n_fit) })),
+        el('div', { class: 'fact' }, el('span', { text: 'LOO Spearman (live)' }), el('b', { text: String(s.loo_spearman) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Odds AUC (held-out)' }), el('b', { text: String(s.odds_auc) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Odds Brier (held-out)' }), el('b', { text: String(s.odds_brier) })),
+        el('div', { class: 'fact' }, el('span', { text: 'Peer groups' }), el('b', { text: String(s.odds_groups) }))
+      ),
+      el('p', { class: 'sub', text: 'Validation is held-out: the Spearman is leave-one-out over the live fit set, and the AUC and Brier score refit the peer groups without each live protocol in turn (1 and 0 are perfect). Coverage: ' + s.protocols_seen + ' protocols seen, ' + s.watchlist_count + ' on the watchlist, ' + s.early_pre_token + ' early pre-token picks, ' + s.already_trading + ' already trading. Rank ranges are ' + (m.bootstrap_runs || 200) + ' bootstrap refits of the curve; each row is also rechecked at TVL \u00b110%.' })
     );
   }
 
@@ -315,13 +331,18 @@
       el('h3', { text: 'Implied value' }),
       el('div', { class: 'equation' },
         el('div', null, el('span', { text: 'TVL' }), el('b', { class: 'num', text: fmtUsd(row.tvl_usd) })),
-        el('div', null, el('span', { text: 'Seven-day growth' }), el('b', { class: 'num', text: fmtPct(row.change_7d) })),
         el('div', null, el('span', { text: 'Age with no token' }), el('b', { class: 'num', text: fmtAge(row.age_days) })),
-        el('div', null, el('span', { text: 'Growth multiplier' }), el('b', { class: 'num', text: String(row.growth_multiplier) })),
-        el('div', null, el('span', { text: 'Maturity multiplier' }), el('b', { class: 'num', text: String(row.maturity_multiplier) })),
-        el('div', null, el('span', { text: 'Implied value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
+        el('div', null, el('span', { text: 'Size-curve mcap' }), el('b', { class: 'num', text: fmtUsd(row.size_curve_value) })),
+        el('div', null, el('span', { text: 'Peer group' }), el('b', { class: 'num', text: row.peer_group + ' (' + row.tokened_peers + '/' + row.peers + ' tokened)' })),
+        el('div', null, el('span', { text: 'Peer tokened share' }), el('b', { class: 'num', text: Math.round(row.odds_peer_share * 100) + '%' })),
+        el('div', null, el('span', { text: 'Launch odds' }), el('b', { class: 'num', text: Math.round(row.odds * 100) + '%' })),
+        el('div', null, el('span', { text: 'Expected value' }), el('b', { class: 'num', text: fmtUsd(row.implied_value_usd) }))
       ),
-      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the same function scores every protocol. The page recomputes this row as ' + fmtUsd(impliedOf(row, DATA.model)) + (impliedOf(row, DATA.model) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
+      el('p', { class: 'sub', text: 'Model ' + DATA.model_version + ': the size curve fitted on live tokens implies a market cap of ' + fmtUsd(row.size_curve_value) + ' for this TVL; the peer group\u2019s odds discount it to ' + fmtUsd(row.implied_value_usd) + '. The page recomputes this row as ' + fmtUsd(impliedOf(row, DATA.model, DATA.stats)) + (impliedOf(row, DATA.model, DATA.stats) === row.implied_value_usd ? ', the same number board.json carries.' : ', which differs from the board: the data would be stale.') + ' This is an estimate, not a price.' })
+    ));
+    dialog.appendChild(el('section', { class: 'detail-section' },
+      el('h3', { text: 'Rank confidence' }),
+      el('p', { class: 'sub', text: 'Rank ' + row.rank + ' of ' + DATA.board_size + '; ' + row.rank_stability + '. The range is the 5th\u201395th percentile of this row\u2019s rank across 200 bootstrap refits of the size curve, widened to include a re-check of every row at TVL \u00b110% \u2014 so a rank that looks solid inside the bootstrap but moves when the input moves still reads as volatile.' })
     ));
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'Farm plan' }),

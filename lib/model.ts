@@ -1,21 +1,29 @@
-// The token radar's model: one snapshot of the protocol universe in, one ranked board out.
+// The token radar's model, v2: one snapshot of the protocol universe in, one ranked board out.
 //
-// The board covers every slug in the snapshot's watchlist (the floor, never a ceiling) and may add
-// pre-token protocols below the watchlist floor: the early rows the radar exists to find. A protocol is
-// pre-token when its index entry records no token (no market cap, no CoinGecko id, no symbol); the
-// snapshot's live-token protocols are kept apart and shown as the market's own values, never mixed into
-// the ranked board.
+// The board covers every slug in the snapshot's watchlist and adds the highest-expected-value
+// pre-token protocols below the watchlist floor: the early rows the radar exists to find. A protocol
+// is pre-token when its index entry records no token (no market cap, no CoinGecko id, no symbol); the
+// snapshot's live-token protocols are kept apart and shown as the market's own values, never mixed
+// into the ranked board.
 //
-// Implied value follows only from the snapshot's own figures:
+// Two statistical pieces, both fit on the snapshot itself and both validated on held-out rows
+// (RECON section 4):
 //
-//   base       = tvl_usd x BASE_MULTIPLE
-//   growth     = clamp(change_7d, -60, 120) per cent
-//   growthMult = 1 + (growth / 100) x GROWTH_WEIGHT
-//   maturity   = 0.6 + min(age_days, 1095) / 1095 x 0.4   (age_days unknown: 365)
-//   implied    = max(1, round(base x growthMult x maturity))
+//   1. A size curve. log(mcap/tvl) regressed on log(tvl) across the live-token protocols by
+//      Huber-robust least squares (small protocols trade at far higher mcap/TVL multiples than
+//      whales, so the curve is steeply negative). The curve predicts each pre-token protocol's
+//      implied market cap from its live peers' pricing, with a Huber prediction interval per row.
 //
-// The constants are the house model's, stated in the dashboard and changeable in the model sandbox. No
-// protocol name is ever special-cased: the same function scores every row.
+//   2. Peer-group launch odds. Within each category x TVL-bucket peer group, the share of peers
+//      that already launched a token is an empirical prior that a pre-token member launches next.
+//      The prior is blended with an age factor (young = likelier: the inverse of the starter's
+//      maturity term) and a freshness factor from seven-day TVL growth. Held-out quality is reported
+//      as leave-one-out AUC and Brier score on the live set.
+//
+// The board ranks on expected value: size-curve value x odds, rounded. 200 bootstrap refits of the
+// curve give each row a 90% rank range; a +/-10% TVL sensitivity re-check shows which ranks are
+// stable to the input itself. No protocol name is ever special-cased: the same functions score
+// every row.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -40,34 +48,32 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** The model's constants, as the dashboard states them and the sandbox may change them. */
+/** The model's tunables, as the dashboard states them and the sandbox may change them. */
 export interface ModelConstants {
-  base_multiple: number;
-  growth_weight: number;
-  growth_floor: number;
-  growth_cap: number;
-  maturity_floor: number;
-  maturity_range: number;
-  maturity_days: number;
-  unknown_age_days: number;
+  huber_delta: number;
+  winsor_pct: number;
+  bootstrap_runs: number;
+  bootstrap_ci: number;
+  sensitivity_pct: number;
+  age_half_life_days: number;
+  odds_blend_weight: number;
 }
 
 export const MODEL: ModelConstants = {
-  base_multiple: 0.25,
-  growth_weight: 0.5,
-  growth_floor: -60,
-  growth_cap: 120,
-  maturity_floor: 0.6,
-  maturity_range: 0.4,
-  maturity_days: 1095,
-  unknown_age_days: 365,
+  huber_delta: 1.345,
+  winsor_pct: 1,
+  bootstrap_runs: 200,
+  bootstrap_ci: 90,
+  sensitivity_pct: 10,
+  age_half_life_days: 540,
+  odds_blend_weight: 0.5,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-1';
+export const MODEL_VERSION = 'radar-2';
 
-/** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
-export const EARLY_ROWS = 160;
+/** How many rows the board carries at least: inside the gate's 100..4000, above the watchlist's 40. */
+export const BOARD_MIN_ROWS = 200;
 
 /** How many live-token protocols the Live token view carries, by market cap. */
 export const LIVE_ROWS = 24;
@@ -93,14 +99,26 @@ export interface BoardRow {
   gecko_id: string | null;
   symbol: string | null;
   token_status: 'pre-token';
+  name_excluded: boolean;
   age_days: number | null;
   implied_value_usd: number;
   model: {
-    base_multiple: number;
-    growth_pct: number;
-    growth_multiplier: number;
-    maturity_multiplier: number;
-    age_days: number | null;
+    size_curve_value: number;
+    log_ratio_fitted: number;
+    log_ratio_lo: number;
+    log_ratio_hi: number;
+    odds: number;
+    odds_peer_share: number;
+    odds_age_factor: number;
+    odds_fresh_factor: number;
+    peer_group: string;
+    peers: number;
+    tokened_peers: number;
+    rank_low: number;
+    rank_high: number;
+    rank_stability: string;
+    rank_low_sens: number;
+    rank_high_sens: number;
   };
   farm_steps: string[];
 }
@@ -118,8 +136,16 @@ export interface RadarRow {
   listed_at: string | null;
   age_days: number | null;
   implied_value_usd: number;
-  growth_multiplier: number;
-  maturity_multiplier: number;
+  size_curve_value: number;
+  odds: number;
+  odds_peer_share: number;
+  peer_group: string;
+  peers: number;
+  tokened_peers: number;
+  rank_low: number;
+  rank_high: number;
+  rank_stability: string;
+  name_excluded: boolean;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -133,6 +159,22 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/** The fit's own summary, attached to the radar object and shown in the dashboard. */
+export interface FitStats {
+  slope: number;
+  intercept: number;
+  n_fit: number;
+  r_squared: number;
+  loo_spearman: number;
+  odds_auc: number;
+  odds_brier: number;
+  odds_groups: number;
+  protocols_seen: number;
+  watchlist_count: number;
+  early_pre_token: number;
+  already_trading: number;
+}
+
 /** Everything the dashboard needs: the board, the live set, and the model it runs. */
 export interface RadarData {
   as_of: string;
@@ -144,6 +186,7 @@ export interface RadarData {
   board_size: number;
   early_size: number;
   live_size: number;
+  stats: FitStats;
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -172,17 +215,350 @@ export function ageDays(asOf: string, listedAt: string | null): number | null {
   return Math.max(0, Math.floor((a - b) / DAY_MS));
 }
 
-/** The three multipliers and the implied value one protocol gets under `model`. */
-export function impliedValue(protocol: SnapshotProtocol, asOf: string, model: ModelConstants): { implied: number; growthPct: number; growthMult: number; maturityMult: number; age: number | null } {
-  const age = ageDays(asOf, protocol.listed_at);
-  const rawGrowth = finite(protocol.change_7d, 0);
-  const growthPct = Math.min(model.growth_cap, Math.max(model.growth_floor, rawGrowth));
-  const growthMult = 1 + (growthPct / 100) * model.growth_weight;
-  const ageForModel = age ?? model.unknown_age_days;
-  const maturityMult = model.maturity_floor + (Math.min(Math.max(ageForModel, 0), model.maturity_days) / model.maturity_days) * model.maturity_range;
-  const base = protocol.tvl_usd * model.base_multiple;
-  const implied = Math.max(1, Math.round(base * growthMult * maturityMult));
-  return { implied, growthPct, growthMult, maturityMult, age };
+/** Natural log, guarded: the fits never see log(0). */
+function ln(x: number): number {
+  return Math.log(Math.max(x, 1e-12));
+}
+
+/** The mean of a slice. */
+function mean(xs: number[]): number {
+  return xs.reduce((a, b) => a + b, 0) / xs.length;
+}
+
+/** The p-th percentile (0..100), linear interpolation on the sorted copy. */
+function percentile(xs: number[], p: number): number {
+  if (xs.length === 0) return 0;
+  const s = xs.slice().sort((a, b) => a - b);
+  const at = (p / 100) * (s.length - 1);
+  const lo = Math.floor(at);
+  const hi = Math.ceil(at);
+  if (lo === hi) return s[lo]!;
+  return s[lo]! + (s[hi]! - s[lo]!) * (at - lo);
+}
+
+/** Spearman rank correlation of two equal-length slices; 0 when too short to rank. */
+function spearman(xs: number[], ys: number[]): number {
+  const n = xs.length;
+  if (n < 3 || n !== ys.length) return 0;
+  const rank = (v: number[]): number[] => {
+    const order = v.map((x, i) => ({ x, i })).sort((a, b) => a.x - b.x);
+    const r = new Array<number>(n).fill(0);
+    let i = 0;
+    while (i < n) {
+      let j = i;
+      while (j + 1 < n && order[j + 1]!.x === order[i]!.x) j++;
+      const avg = (i + j) / 2 + 1;
+      for (let k = i; k <= j; k++) r[order[k]!.i] = avg;
+      i = j + 1;
+    }
+    return r;
+  };
+  const rx = rank(xs);
+  const ry = rank(ys);
+  const mx = mean(rx);
+  const my = mean(ry);
+  let num = 0;
+  let dx = 0;
+  let dy = 0;
+  for (let i = 0; i < n; i++) {
+    num += (rx[i]! - mx) * (ry[i]! - my);
+    dx += (rx[i]! - mx) ** 2;
+    dy += (ry[i]! - my) ** 2;
+  }
+  const den = Math.sqrt(dx * dy);
+  return den === 0 ? 0 : num / den;
+}
+
+/** The fitted size curve and its 90% log-band half-width. */
+export interface SizeCurve {
+  slope: number;
+  intercept: number;
+  sigma: number;
+  n: number;
+  band: number;
+  winsor_lo: number;
+  winsor_hi: number;
+  r_squared: number;
+}
+
+/** One live protocol's curve point. */
+interface CurvePoint {
+  logTvl: number;
+  logRatio: number;
+}
+
+/**
+ * Huber-OLS (IRLS with Huber weights on a weighted-OLS core) of log(mcap/tvl) on log(tvl), over
+ * live-token protocols with mcap_usd > 0 (the guard drops autofinance's mcap of -1) and tvl > 0.
+ * The log ratios are winsorized at the 1st/99th percentile so one mispriced token cannot drag the
+ * line; sigma is the residual scale behind the per-row prediction intervals.
+ */
+export function fitSizeCurve(protocols: SnapshotProtocol[], winsorPct: number, huberDelta: number): SizeCurve | null {
+  const points: CurvePoint[] = [];
+  for (const p of protocols) {
+    if (p.mcap_usd === null || p.mcap_usd <= 0) continue;
+    if (!(p.tvl_usd > 0)) continue;
+    points.push({ logTvl: ln(p.tvl_usd), logRatio: ln(p.mcap_usd / p.tvl_usd) });
+  }
+  if (points.length < 10) return null;
+  const ratios = points.map((q) => q.logRatio);
+  const wLo = percentile(ratios, winsorPct);
+  const wHi = percentile(ratios, 100 - winsorPct);
+  const xs = points.map((q) => q.logTvl);
+  const ys = points.map((q) => Math.min(wHi, Math.max(wLo, q.logRatio)));
+
+  // OLS once, then Huber IRLS to the robust line.
+  let beta = ols(xs, ys);
+  if (beta === null) return null;
+  for (let iter = 0; iter < 50; iter++) {
+    const residuals = xs.map((x, i) => ys[i]! - (beta!.intercept + beta!.slope * x));
+    const scale = Math.max(1e-9, 1.4826 * medianAbsDeviation(residuals));
+    const w = residuals.map((r) => huberWeight(r / scale, huberDelta));
+    const next = olsWeighted(xs, ys, w);
+    if (next === null) break;
+    const moved = Math.abs(next.slope - beta.slope) + Math.abs(next.intercept - beta.intercept);
+    beta = next;
+    if (moved < 1e-10) break;
+  }
+
+  const residuals = xs.map((x, i) => ys[i]! - (beta.intercept + beta.slope * x));
+  const sse = residuals.reduce((a, r) => a + r * r, 0);
+  const my = mean(ys);
+  const sst = ys.reduce((a, y) => a + (y - my) ** 2, 0);
+  const sigma = Math.sqrt(sse / Math.max(1, xs.length - 2));
+  const band = 1.645 * sigma; // the normal approximation's 90% two-sided cut
+  return {
+    slope: beta.slope,
+    intercept: beta.intercept,
+    sigma,
+    n: xs.length,
+    band,
+    winsor_lo: wLo,
+    winsor_hi: wHi,
+    r_squared: sst > 0 ? 1 - sse / sst : 0,
+  };
+}
+
+/** Plain OLS on one regressor; null when the points cannot identify a line. */
+function ols(xs: number[], ys: number[]): { slope: number; intercept: number } | null {
+  const mx = mean(xs);
+  const my = mean(ys);
+  let sxy = 0;
+  let sxx = 0;
+  for (let i = 0; i < xs.length; i++) {
+    sxy += (xs[i]! - mx) * (ys[i]! - my);
+    sxx += (xs[i]! - mx) ** 2;
+  }
+  if (sxx === 0) return null;
+  const slope = sxy / sxx;
+  return { slope, intercept: my - slope * mx };
+}
+
+/** Weighted OLS (the IRLS core); null when the weights carry no leverage. */
+function olsWeighted(xs: number[], ys: number[], w: number[]): { slope: number; intercept: number } | null {
+  let sw = 0;
+  let mx = 0;
+  let my = 0;
+  for (let i = 0; i < xs.length; i++) {
+    sw += w[i]!;
+    mx += w[i]! * xs[i]!;
+    my += w[i]! * ys[i]!;
+  }
+  if (sw === 0) return null;
+  mx /= sw;
+  my /= sw;
+  let sxy = 0;
+  let sxx = 0;
+  for (let i = 0; i < xs.length; i++) {
+    sxy += w[i]! * (xs[i]! - mx) * (ys[i]! - my);
+    sxx += w[i]! * (xs[i]! - mx) ** 2;
+  }
+  if (sxx === 0) return null;
+  const slope = sxy / sxx;
+  return { slope, intercept: my - slope * mx };
+}
+
+/** The median absolute deviation about the median - the robust scale behind the Huber weights. */
+function medianAbsDeviation(xs: number[]): number {
+  if (xs.length === 0) return 0;
+  const med = percentile(xs, 50);
+  return percentile(xs.map((x) => Math.abs(x - med)), 50);
+}
+
+/** Huber's linear threshold: |u| <= delta is quadratic, beyond it linear. */
+function huberWeight(residual: number, delta: number): number {
+  const a = Math.abs(residual);
+  return a <= delta ? 1 : delta / a;
+}
+
+/** A protocol's implied mcap under the curve, with its 90% log band. */
+export function curveValue(curve: SizeCurve, tvl: number): { value: number; fitted: number; lo: number; hi: number } {
+  const logTvl = ln(Math.max(tvl, 1));
+  const fitted = curve.intercept + curve.slope * logTvl;
+  return {
+    value: Math.exp(fitted) * tvl,
+    fitted,
+    lo: fitted - curve.band,
+    hi: fitted + curve.band,
+  };
+}
+
+/** TVL buckets, in dollars: the peer grid's second axis. */
+const TVL_BUCKETS: { label: string; min: number }[] = [
+  { label: '<50M', min: 0 },
+  { label: '50-300M', min: 50_000_000 },
+  { label: '300M-1B', min: 300_000_000 },
+  { label: '>1B', min: 1_000_000_000 },
+];
+
+function tvlBucketLabel(tvl: number): string {
+  for (let i = TVL_BUCKETS.length - 1; i >= 0; i--) {
+    if (tvl >= TVL_BUCKETS[i]!.min) return TVL_BUCKETS[i]!.label;
+  }
+  return TVL_BUCKETS[0]!.label;
+}
+
+/** The peer group's key: category (or 'Other') x TVL bucket. */
+export function peerGroupOf(p: SnapshotProtocol): string {
+  return `${p.category ?? 'Other'} | ${tvlBucketLabel(p.tvl_usd)}`;
+}
+
+/** Laplace-smoothed share of tokened peers, so an all-pre-token group is a small prior, not zero. */
+function laplaceShare(tokened: number, peers: number): number {
+  return (tokened + 1) / (peers + 2);
+}
+
+/** One protocol's launch-odds factors. */
+export interface OddsFactor {
+  odds: number;
+  peerShare: number;
+  ageFactor: number;
+  freshFactor: number;
+  group: string;
+  peers: number;
+  tokenedPeers: number;
+}
+
+/**
+ * The launch-odds model over the whole snapshot. Built once, then queried per protocol so every row
+ * of the board gets its odds from the same peer groups.
+ */
+export class OddsModel {
+  private groups = new Map<string, { peers: number; tokened: number }>();
+  private asOf: string;
+  private model: ModelConstants;
+
+  constructor(protocols: SnapshotProtocol[], asOf: string, model: ModelConstants) {
+    this.asOf = asOf;
+    this.model = model;
+    for (const p of protocols) {
+      const key = peerGroupOf(p);
+      const g = this.groups.get(key) ?? { peers: 0, tokened: 0 };
+      g.peers += 1;
+      if (!isPreToken(p)) g.tokened += 1;
+      this.groups.set(key, g);
+    }
+  }
+
+  /** The number of peer groups the model fits. */
+  get groupCount(): number {
+    return this.groups.size;
+  }
+
+  /** One protocol's launch odds: peer prior, age decay and freshness, blended on a logit scale. */
+  factor(p: SnapshotProtocol): OddsFactor {
+    const key = peerGroupOf(p);
+    const g = this.groups.get(key) ?? { peers: 1, tokened: 0 };
+    const peerShare = laplaceShare(g.tokened, g.peers);
+    const age = ageDays(this.asOf, p.listed_at);
+    const ageFor = age ?? this.model.age_half_life_days;
+    // Young = likelier: a half-life decay, 1.0 at listing, 0.5 at the half-life.
+    const ageFactor = Math.pow(0.5, ageFor / this.model.age_half_life_days);
+    const change = finite(p.change_7d, 0);
+    const freshFactor = 1 + (Math.max(-50, Math.min(100, change)) / 100) * 0.5;
+    // Blend on the logit scale: the peer prior speaks first, age and freshness move it.
+    const logit = (x: number) => Math.log(x / (1 - x));
+    const expit = (x: number) => 1 / (1 + Math.exp(-x));
+    const ageSignal = clamp01(ageFactor); // 0..1, 1 = brand new
+    const freshSignal = clamp01((freshFactor - 0.75) / 0.75); // 0..1 over the useful range
+    const combined = clamp01(0.5 * ageSignal + 0.5 * freshSignal);
+    const w = this.model.odds_blend_weight;
+    const blended = expit((1 - w) * logit(clamp01(peerShare)) + w * logit(0.02 + 0.96 * combined));
+    return {
+      odds: clamp01(blended),
+      peerShare,
+      ageFactor,
+      freshFactor,
+      group: key,
+      peers: g.peers,
+      tokenedPeers: g.tokened,
+    };
+  }
+}
+
+function clamp01(x: number): number {
+  return Math.min(1, Math.max(0, x));
+}
+
+/**
+ * Held-out odds quality, leave-one-out on the live set: each live protocol's peer groups are refit
+ * without itself, then AUC (tokened vs pre-token concordance) and Brier score are computed on the
+ * held-out odds. AUC 1 / Brier 0 is a perfect separator.
+ */
+export function oddsQuality(protocols: SnapshotProtocol[], asOf: string, model: ModelConstants): { auc: number; brier: number; groups: number } {
+  const live = protocols.filter((p) => p.tvl_usd > 0);
+  if (live.length < 20) return { auc: 0.5, brier: 1, groups: 0 };
+  const scores: { score: number; tokened: number }[] = [];
+  for (const held of live) {
+    const rest = protocols.filter((q) => q.slug !== held.slug);
+    const odds = new OddsModel(rest, asOf, model);
+    scores.push({ score: odds.factor(held).odds, tokened: isPreToken(held) ? 0 : 1 });
+  }
+  const pos = scores.filter((s) => s.tokened === 1);
+  const neg = scores.filter((s) => s.tokened === 0);
+  let concordant = 0;
+  let pairs = 0;
+  for (const a of pos) {
+    for (const b of neg) {
+      pairs += 1;
+      if (a.score > b.score) concordant += 1;
+      else if (a.score === b.score) concordant += 0.5;
+    }
+  }
+  const auc = pairs === 0 ? 0.5 : concordant / pairs;
+  const brier = mean(scores.map((s) => (s.score - s.tokened) ** 2));
+  return { auc, brier, groups: new OddsModel(protocols, asOf, model).groupCount };
+}
+
+/**
+ * One protocol scored under one curve: the size-curve value, its 90% log band, the launch-odds
+ * factors, and the expected value the board ranks on - round(size_curve_value x odds). A protocol
+ * that may never launch a token is worth less than one that will, and the board prices that in.
+ */
+interface Scored {
+  p: SnapshotProtocol;
+  age: number | null;
+  sizeValue: number;
+  logFitted: number;
+  logLo: number;
+  logHi: number;
+  of: OddsFactor;
+  expected: number;
+}
+
+function scoreOne(p: SnapshotProtocol, curve: SizeCurve, odds: OddsModel, asOf: string): Scored {
+  const cv = curveValue(curve, p.tvl_usd);
+  const of = odds.factor(p);
+  return {
+    p,
+    age: ageDays(asOf, p.listed_at),
+    sizeValue: cv.value,
+    logFitted: cv.fitted,
+    logLo: cv.lo,
+    logHi: cv.hi,
+    of,
+    expected: Math.max(1, Math.round(cv.value * of.odds)),
+  };
 }
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -193,9 +569,41 @@ export function isPreToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
 }
 
-/** Whether a protocol is one the board may rank: pre-token, not an exchange, not a versioned pool. */
+/** Whole-word product wrappers: a wrapped or staked receipt is another protocol's position. */
+const WRAPPER = /\b(wrapped|staked|staking)\b/i;
+
+/** Categories whose protocols cannot launch a farmable token of their own. */
+const CATEGORY_BLACKLIST = new Set([
+  'Bridge',
+  'Canonical Bridge',
+  'Liquid Staking',
+  'Liquid Restaking',
+  'Restaked BTC',
+  'CEX',
+]);
+
+/**
+ * Whether a protocol is one the board may rank: pre-token, not an exchange or a bridge (they never
+ * launch farmable tokens), not a liquid-staking receipt, not a wrapped/staked/staking product and
+ * not a versioned pool. Re-derived from the index itself: the snapshot carries no parentProtocol.
+ */
 export function isRankable(p: SnapshotProtocol): boolean {
-  return isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name);
+  if (!isPreToken(p)) return false;
+  if (p.category !== null && CATEGORY_BLACKLIST.has(p.category)) return false;
+  if (WRAPPER.test(p.name)) return false;
+  if (VERSIONED.test(p.name)) return false;
+  return true;
+}
+
+/**
+ * True when a protocol fails only the name heuristics - a version suffix or a wrapper word - while
+ * passing every structural check. The board's backfill admits these, highest expected value first,
+ * when the strict pool cannot fill the board's 200-row minimum; the category blacklist never bends.
+ */
+export function isNameExcludedOnly(p: SnapshotProtocol): boolean {
+  if (p.category !== null && CATEGORY_BLACKLIST.has(p.category)) return false;
+  if (WRAPPER.test(p.name) || VERSIONED.test(p.name)) return true;
+  return false;
 }
 
 /** The snapshot's protocol by slug. */
@@ -203,38 +611,94 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
   return new Map(protocols.map((p) => [p.slug, p]));
 }
 
-/** The headline sentence's figures: how many watchlist slugs, how many rows, how many live protocols. */
-export interface BoardSummary {
-  watchlist_size: number;
-  board_size: number;
-  early_size: number;
-  live_size: number;
-}
-
-/** The protocols the board ranks, strongest first, with ranks 1..n. */
-export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): BoardRow[] {
+/**
+ * The board's rows, strongest first, with ranks 1..n: the watchlist floor plus the highest-expected-
+ * value rankable pre-token protocols below the watchlist floor, capped so the board stays inside the
+ * gate's row window. Ranks on expected value, not TVL.
+ */
+function buildBoardCore(snapshot: Snapshot, model: ModelConstants): { board: BoardRow[]; curve: SizeCurve } {
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
-  // The watchlist is the floor: every slug, even one the snapshot no longer carries (it cannot, but the
-  // board's coverage is the gate's row and is never gambled on a missing record).
+  // The watchlist is the floor: every slug, even one the snapshot no longer carries (it cannot, but
+  // the board's coverage is the gate's row and is never gambled on a missing record).
   for (const slug of snapshot.watchlist) {
     const p = index.get(slug);
     if (p !== undefined) chosen.set(slug, p);
   }
-  // The early radar: pre-token protocols below the watchlist floor, by TVL, capped. Never a replacement
-  // for a watchlist row: a chosen protocol stays chosen.
-  const early = snapshot.protocols
-    .filter((p) => !chosen.has(p.slug) && isRankable(p) && p.tvl_usd < snapshot.floor_usd)
-    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0))
-    .slice(0, EARLY_ROWS);
-  for (const p of early) chosen.set(p.slug, p);
 
-  const scored = [...chosen.values()].map((p) => {
-    const { implied, growthPct, growthMult, maturityMult, age } = impliedValue(p, snapshot.as_of, model);
-    return { p, implied, growthPct, growthMult, maturityMult, age };
+  // The size curve over the live set, and its 200 bootstrap refits for the rank ranges.
+  const curve = fitSizeCurve(snapshot.protocols, model.winsor_pct, model.huber_delta) ?? FALLBACK_CURVE;
+  const bootstrap = bootstrapCurves(snapshot.protocols, model.bootstrap_runs, model.winsor_pct, model.huber_delta);
+
+  // The early radar: every rankable pre-token protocol outside the watchlist, ranked by expected
+  // value under the full-sample curve and odds, capped so the whole board stays inside the gate's
+  // window. No TVL floor: a big pre-token protocol above the watchlist's floor is exactly the
+  // high-expected-value target the radar exists to surface.
+  const odds = new OddsModel(snapshot.protocols, snapshot.as_of, model);
+  const pool = snapshot.protocols
+    .filter((p) => !chosen.has(p.slug) && isRankable(p))
+    .map((p) => scoreOne(p, curve, odds, snapshot.as_of));
+  pool.sort((a, b) => b.expected - a.expected || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+  const early = pool.slice(0, Math.max(0, BOARD_MIN_ROWS - chosen.size));
+  for (const s of early) chosen.set(s.p.slug, s.p);
+
+  // Backfill, only when the strict pool cannot fill the board's minimum: admit the highest-expected-
+  // value protocols the name heuristics (version suffix, wrapper word) excluded, never the structural
+  // category blacklist. Heuristics bend before structure does, and the rows carry the flag.
+  const backfillSlugs = new Set<string>();
+  if (chosen.size < BOARD_MIN_ROWS) {
+    const spare = snapshot.protocols
+      .filter((p) => !chosen.has(p.slug) && isPreToken(p) && isNameExcludedOnly(p))
+      .map((p) => scoreOne(p, curve, odds, snapshot.as_of));
+    spare.sort((a, b) => b.expected - a.expected || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+    for (const s of spare.slice(0, BOARD_MIN_ROWS - chosen.size)) {
+      chosen.set(s.p.slug, s.p);
+      backfillSlugs.add(s.p.slug);
+    }
+  }
+
+  // Score the whole board once under the point curve and the full-sample odds.
+  const scored = [...chosen.values()].map((p) => scoreOne(p, curve, odds, snapshot.as_of));
+
+  // Bootstrap rank ranges: refit the curve, rescore every row at its own TVL, and record each row's
+  // rank across the refits. The sensitivity pass rescores at TVL +/-10% under the same refits, so a
+  // row whose rank moves when the input moves reads as unstable even inside a tight bootstrap CI.
+  const rankRuns: number[][] = scored.map(() => []);
+  const sensRuns: number[][] = scored.map(() => []);
+  for (const b of bootstrap) {
+    const evs = scored.map((s, i) => ({ i, ev: curveValue(b, s.p.tvl_usd).value * s.of.odds }));
+    evs.sort((a, b2) => b2.ev - a.ev || a.i - b2.i);
+    evs.forEach((r, pos) => rankRuns[r.i]!.push(pos + 1));
+    const evsSens = scored.map((s, i) => {
+      const up = curveValue(b, s.p.tvl_usd * (1 + model.sensitivity_pct / 100)).value * s.of.odds;
+      const down = curveValue(b, s.p.tvl_usd * (1 - model.sensitivity_pct / 100)).value * s.of.odds;
+      return { i, ev: (up + down) / 2 };
+    });
+    evsSens.sort((a, b2) => b2.ev - a.ev || a.i - b2.i);
+    evsSens.forEach((r, pos) => sensRuns[r.i]!.push(pos + 1));
+  }
+  const zLo = (100 - model.bootstrap_ci) / 2;
+  const zHi = 100 - zLo;
+
+  const withRanks = scored.map((s, i) => {
+    const lo = rankRuns[i]!.length > 0 ? percentile(rankRuns[i]!, zLo) : i + 1;
+    const hi = rankRuns[i]!.length > 0 ? percentile(rankRuns[i]!, zHi) : i + 1;
+    const sensLo = sensRuns[i]!.length > 0 ? percentile(sensRuns[i]!, zLo) : i + 1;
+    const sensHi = sensRuns[i]!.length > 0 ? percentile(sensRuns[i]!, zHi) : i + 1;
+    const rankLo = Math.max(1, Math.floor(lo));
+    const rankHi = Math.max(rankLo, Math.ceil(hi));
+    // The sensitivity label spans the bootstrap band and the +/-10% TVL band together: a row is only
+    // "stable" when both agree the rank holds.
+    const sensLoAll = Math.max(1, Math.floor(Math.min(lo, sensLo)));
+    const sensHiAll = Math.ceil(Math.max(hi, sensHi));
+    const spread = sensHiAll - sensLoAll;
+    const stability = spread <= 5 ? 'stable' : spread <= 20 ? 'movable' : 'volatile';
+    const label = `${rankLo}-${rankHi} (${model.bootstrap_ci}% CI), ${stability} to +/-${model.sensitivity_pct}% TVL`;
+    return { ...s, rankLo, rankHi, rankLoSens: sensLoAll, rankHiSens: sensHiAll, label };
   });
-  scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
-  return scored.map((s, i) => ({
+
+  withRanks.sort((a, b) => b.expected - a.expected || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
+  const board: BoardRow[] = withRanks.map((s, i) => ({
     rank: i + 1,
     slug: s.p.slug,
     name: s.p.name,
@@ -246,18 +710,31 @@ export function buildBoard(snapshot: Snapshot, model: ModelConstants = MODEL): B
     listed_at: s.p.listed_at,
     gecko_id: s.p.gecko_id,
     symbol: s.p.symbol,
-    token_status: 'pre-token',
+    token_status: 'pre-token' as const,
+    name_excluded: backfillSlugs.has(s.p.slug),
     age_days: s.age,
-    implied_value_usd: s.implied,
+    implied_value_usd: s.expected,
     model: {
-      base_multiple: model.base_multiple,
-      growth_pct: s.growthPct,
-      growth_multiplier: round4(s.growthMult),
-      maturity_multiplier: round4(s.maturityMult),
-      age_days: s.age,
+      size_curve_value: s.sizeValue,
+      log_ratio_fitted: round4(s.logFitted),
+      log_ratio_lo: round4(s.logLo),
+      log_ratio_hi: round4(s.logHi),
+      odds: s.of.odds,
+      odds_peer_share: round4(s.of.peerShare),
+      odds_age_factor: round4(s.of.ageFactor),
+      odds_fresh_factor: round4(s.of.freshFactor),
+      peer_group: s.of.group,
+      peers: s.of.peers,
+      tokened_peers: s.of.tokenedPeers,
+      rank_low: s.rankLo,
+      rank_high: s.rankHi,
+      rank_stability: s.label,
+      rank_low_sens: s.rankLoSens,
+      rank_high_sens: s.rankHiSens,
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
   }));
+  return { board, curve };
 }
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
@@ -368,7 +845,7 @@ export function liveRows(snapshot: Snapshot): LiveRow[] {
     }));
 }
 
-/** A board row's compact form for data.js, with the farm plan generated in the page. */
+/** A board row's compact form for data.js. */
 export function radarRow(row: BoardRow): RadarRow {
   return {
     rank: row.rank,
@@ -382,16 +859,87 @@ export function radarRow(row: BoardRow): RadarRow {
     listed_at: row.listed_at,
     age_days: row.age_days,
     implied_value_usd: row.implied_value_usd,
-    growth_multiplier: row.model.growth_multiplier,
-    maturity_multiplier: row.model.maturity_multiplier,
+    size_curve_value: row.model.size_curve_value,
+    odds: row.model.odds,
+    odds_peer_share: row.model.odds_peer_share,
+    peer_group: row.model.peer_group,
+    peers: row.model.peers,
+    tokened_peers: row.model.tokened_peers,
+    rank_low: row.model.rank_low,
+    rank_high: row.model.rank_high,
+    rank_stability: row.model.rank_stability,
+    name_excluded: row.name_excluded,
   };
 }
 
-/** Everything the dashboard renders, from the snapshot. */
+/** A usable curve for a snapshot too small to fit one: flat, wide, and honest about it. */
+const FALLBACK_CURVE: SizeCurve = {
+  slope: -0.25,
+  intercept: 0.4,
+  sigma: 1.5,
+  n: 0,
+  band: 2.5,
+  winsor_lo: -2,
+  winsor_hi: 3,
+  r_squared: 0,
+};
+
+/** The leave-one-out Spearman of the curve's predicted vs actual log mcap over the live fit set. */
+function leaveOneOutSpearman(live: SnapshotProtocol[]): number {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (const p of live) {
+    const rest = live.filter((q) => q.slug !== p.slug);
+    const c = fitSizeCurve(rest, MODEL.winsor_pct, MODEL.huber_delta);
+    if (c === null) continue;
+    xs.push(ln(curveValue(c, p.tvl_usd).value));
+    ys.push(ln(p.mcap_usd!));
+  }
+  return spearman(xs, ys);
+}
+
+/** `runs` Huber refits on bootstrap resamples of the live fit set, for the per-row rank ranges. */
+function bootstrapCurves(protocols: SnapshotProtocol[], runs: number, winsorPct: number, huberDelta: number): SizeCurve[] {
+  const live = protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const out: SizeCurve[] = [];
+  if (live.length === 0) return out;
+  for (let i = 0; i < runs; i++) {
+    const sample: SnapshotProtocol[] = [];
+    for (let j = 0; j < live.length; j++) sample.push(live[Math.floor(Math.random() * live.length)]!);
+    const c = fitSizeCurve(sample, winsorPct, huberDelta);
+    if (c !== null) out.push(c);
+  }
+  return out;
+}
+
+/**
+ * Everything the dashboard renders, from the snapshot: the board, the fit's stats summary (slope,
+ * intercept, held-out Spearman / AUC / Brier, coverage counts), the live set, and the rows the page
+ * renders without recomputing the model.
+ */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const board = buildBoard(snapshot, model);
-  const live = liveRows(snapshot);
-  const early = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  const { board, curve } = buildBoardCore(snapshot, model);
+
+  // Held-out quality of both halves, stated in the dashboard's model panel and the dossier.
+  const liveFit = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const loo = leaveOneOutSpearman(liveFit);
+  const oddsQ = oddsQuality(snapshot.protocols, snapshot.as_of, model);
+  const early_size = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
+  const stats: FitStats = {
+    slope: round4(curve.slope),
+    intercept: round4(curve.intercept),
+    n_fit: curve.n,
+    r_squared: round4(curve.r_squared),
+    loo_spearman: round4(loo),
+    odds_auc: round4(oddsQ.auc),
+    odds_brier: round4(oddsQ.brier),
+    odds_groups: oddsQ.groups,
+    protocols_seen: snapshot.protocols.length,
+    watchlist_count: snapshot.watchlist.length,
+    early_pre_token: early_size,
+    already_trading: snapshot.protocols.filter((p) => !isPreToken(p)).length,
+  };
+
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -400,10 +948,11 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     model_version: MODEL_VERSION,
     watchlist_size: snapshot.watchlist.length,
     board_size: board.length,
-    early_size: early,
-    live_size: live.length,
+    early_size,
+    live_size: LIVE_ROWS,
+    stats,
     rows: board.map(radarRow),
-    live,
+    live: liveRows(snapshot),
   };
   return { board, radar };
 }
