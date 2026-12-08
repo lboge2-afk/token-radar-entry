@@ -5,3 +5,6 @@
 [2026-12-08T20:47:39Z] ccode session A attempt 1 OK (log /tmp/ccode_A.log)
 [2026-12-08T21:06:47Z] ccode session A attempt 1 OK (log /tmp/ccode_A.log)
 SESSION_A_BUILD_OK rows 200
+[2026-12-08T21:06:48Z] session A build verified
+[2026-12-08T21:17:10Z] ccode session B attempt 1 OK (log /tmp/ccode_B.log)
+SESSION_B_BUILD_OK
