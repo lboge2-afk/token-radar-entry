@@ -22,8 +22,11 @@
 //
 // The board ranks on expected value: size-curve value x odds, rounded. 200 bootstrap refits of the
 // curve give each row a 90% rank range; a +/-10% TVL sensitivity re-check shows which ranks are
-// stable to the input itself. No protocol name is ever special-cased: the same functions score
-// every row.
+// stable to the input itself. Every row also carries its farm verdict, computed from the farm plan's
+// own arithmetic - gas per transaction on the protocol's first chain, the transactions the hold
+// window needs, capital and its share of the pool, weekly hours, and expected value per dollar
+// farmed - so the verdict is dollars and hours, never adjectives. No protocol name is ever
+// special-cased: the same functions score every row.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -57,6 +60,9 @@ export interface ModelConstants {
   sensitivity_pct: number;
   age_half_life_days: number;
   odds_blend_weight: number;
+  farm_engagement_multiple: number;
+  farm_setup_minutes: number;
+  farm_weekly_minutes: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -67,6 +73,9 @@ export const MODEL: ModelConstants = {
   sensitivity_pct: 10,
   age_half_life_days: 540,
   odds_blend_weight: 0.5,
+  farm_engagement_multiple: 8,
+  farm_setup_minutes: 30,
+  farm_weekly_minutes: 40,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
@@ -84,6 +93,30 @@ export interface FarmStep {
   cost: string;
   time: string;
 }
+
+/**
+ * One row's farm verdict, in dollars and hours: what the plan costs to run, what share of the pool
+ * one farmer is, and the expected value per dollar farmed (the engagement multiple x implied value
+ * over TVL). The verdict band is farm now at 2x or better, skip under 1x - below the capital the
+ * position locks - and marginal between.
+ */
+export interface FarmVerdict {
+  verdict: 'farm now' | 'marginal' | 'skip';
+  reason: string;
+  gas_usd: number;
+  tx_count: number;
+  capital_usd: number;
+  tvl_share_pct: number;
+  hold_days: number;
+  hours_per_week: number;
+  ev_per_dollar: number;
+}
+
+/** Verdict bands, in EV per dollar farmed: farm now at/above twice the capital locked, skip below 1x. */
+export const FARM_NOW_MIN = 2;
+export const FARM_SKIP_BELOW = 1;
+/** A position below this share of the pool's TVL is dust: it cannot move the airdrop's needle. */
+export const FARM_DUST_SHARE = 0.001;
 
 /** One row of board.json: the ranked board's row. */
 export interface BoardRow {
@@ -121,6 +154,7 @@ export interface BoardRow {
     rank_high_sens: number;
   };
   farm_steps: string[];
+  farm_verdict: FarmVerdict;
 }
 
 /** The dashboard's compact view of one row, with farm plans generated in the page. */
@@ -146,6 +180,7 @@ export interface RadarRow {
   rank_high: number;
   rank_stability: string;
   name_excluded: boolean;
+  farm_verdict: FarmVerdict;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -187,6 +222,8 @@ export interface RadarData {
   early_size: number;
   live_size: number;
   stats: FitStats;
+  /** The curve's full-precision coefficients: the page recomputes implied values exactly, not from the rounded stats. */
+  curve: { slope: number; intercept: number };
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -733,6 +770,7 @@ function buildBoardCore(snapshot: Snapshot, model: ModelConstants): { board: Boa
       rank_high_sens: s.rankHiSens,
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
+    farm_verdict: farmVerdict(s.p, s.age, s.expected, model),
   }));
   return { board, curve };
 }
@@ -750,6 +788,85 @@ export function stepText(step: FarmStep): string {
 /** The first chain a protocol names, or a neutral phrase. */
 function chainOf(p: SnapshotProtocol): string {
   return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
+}
+
+/** Gas per routine transaction on a chain, in dollars: the protocol's first chain decides. */
+const GAS_PER_TX: { test: RegExp; tx: number }[] = [
+  { test: /^solana$/i, tx: 0.01 },
+  { test: /^sui$|^aptos$/i, tx: 0.05 },
+  { test: /^binance$|^bnb/i, tx: 0.15 },
+  { test: /^avalanche$/i, tx: 0.25 },
+  { test: /^tron$/i, tx: 0.3 },
+  { test: /^bitcoin/i, tx: 2 },
+  { test: /^ethereum$/i, tx: 6 },
+];
+const GAS_DEFAULT_TX = 0.2;
+
+function gasPerTx(chains: string[]): number {
+  const chain = chains.length > 0 ? chains[0]! : '';
+  for (const g of GAS_PER_TX) if (g.test.test(chain)) return g.tx;
+  return GAS_DEFAULT_TX;
+}
+
+/** `$2.20` under $10, `$66` at and above. */
+function money(n: number): string {
+  return n >= 10 ? `$${Math.round(n)}` : `$${n.toFixed(2)}`;
+}
+
+/** A TVL share in percent, trimmed: 4.4 prints as 4.4, 0.00022 as 0.00022, 5.4e-6 as 0.0000054. */
+function sharePct(share: number): string {
+  if (share >= 0.01) return String(Number(share.toFixed(2)));
+  if (share <= 0) return '0';
+  return String(Number(share.toPrecision(2)));
+}
+
+const round2 = (n: number): number => Math.round(n * 100) / 100;
+
+/**
+ * One protocol's farm verdict, computed from the plan's own arithmetic: capitalFor's position, the
+ * chain's gas, one setup transaction plus one weekly action over the hold window, ten one-off
+ * minutes plus half an hour a week, and expected value per dollar farmed at the engagement multiple.
+ * Every number in the reason is derived here; nothing is an adjective.
+ */
+export function farmVerdict(p: SnapshotProtocol, age: number | null, impliedValue: number, model: ModelConstants): FarmVerdict {
+  const chain = chainOf(p);
+  const capital = capitalFor(p);
+  const hold = holdDaysFor(age);
+  const perTx = gasPerTx(p.chains);
+  const txCount = Math.min(12, 2 + Math.ceil(hold / 7));
+  const gas = round2(txCount * perTx);
+  // Time from the plan's own steps: the one-off minutes (wallet, setup, log) amortized over the hold
+  // window, plus the weekly minutes (action, points check, watching the position).
+  const hoursPerWeek = round2((model.farm_setup_minutes * (7 / hold) + model.farm_weekly_minutes) / 60);
+  const tvl = Math.max(p.tvl_usd, 1);
+  const share = (capital / tvl) * 100;
+  const ev = round2((model.farm_engagement_multiple * impliedValue) / tvl);
+  const expected = Math.round(capital * ev);
+  const weeks = Math.max(1, Math.round(hold / 7));
+  const verdict = ev >= FARM_NOW_MIN ? 'farm now' : ev >= FARM_SKIP_BELOW ? 'marginal' : 'skip';
+  const gasTxt = `~${money(gas)} gas across ${txCount} tx on ${chain}`;
+  const hoursTxt = `${hoursPerWeek.toFixed(1)} h/wk`;
+  const evTxt = `EV/dollar ${ev.toFixed(1)}x`;
+  let reason: string;
+  if (verdict === 'farm now') {
+    reason = `Farm: ${gasTxt} + $${capital} capital for ${hold} days ≈ ${hoursTxt} — ${evTxt}, ~$${expected} expected on the $${capital}.`;
+  } else if (verdict === 'marginal') {
+    reason = `Marginal: ${gasTxt} + $${capital} locked ${weeks} weeks ≈ ${hoursTxt} — ${evTxt}, ~$${expected} expected on $${capital}; worth it only sized down.`;
+  } else {
+    const dust = share < FARM_DUST_SHARE ? 'dust, ' : '';
+    reason = `Skip: capital is ${dust}${sharePct(share)}% of TVL, ${weeks}-week lock, ${gasTxt} + ${hoursTxt} for ${evTxt} — ~$${expected} expected on $${capital}, under the capital it locks.`;
+  }
+  return {
+    verdict,
+    reason,
+    gas_usd: gas,
+    tx_count: txCount,
+    capital_usd: capital,
+    tvl_share_pct: round2(share),
+    hold_days: hold,
+    hours_per_week: hoursPerWeek,
+    ev_per_dollar: ev,
+  };
 }
 
 /** How much capital one farm position needs, from the protocol's own TVL. */
@@ -793,21 +910,22 @@ export function farmSteps(p: SnapshotProtocol, age: number | null): FarmStep[] {
   const chain = chainOf(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
+  const perTx = gasPerTx(p.chains);
   const action = actionFor(p, capital, chain);
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
-      cost: 'under $3 of gas for the first transaction',
+      cost: `no more than ${money(perTx)} of gas for the first transaction`,
       time: '5 minutes',
     },
     {
       text: action,
-      cost: `$${capital} of capital and about $${capital >= 150 ? 8 : 4} of gas`,
+      cost: `$${capital} of capital and about ${money(perTx * 2)} of gas`,
       time: '15 minutes to set up',
     },
     {
       text: `Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.`,
-      cost: 'about $2 of gas a week',
+      cost: `about ${money(perTx)} of gas a week`,
       time: '10 minutes a week',
     },
     {
@@ -869,6 +987,7 @@ export function radarRow(row: BoardRow): RadarRow {
     rank_high: row.model.rank_high,
     rank_stability: row.model.rank_stability,
     name_excluded: row.name_excluded,
+    farm_verdict: row.farm_verdict,
   };
 }
 
@@ -951,6 +1070,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     early_size,
     live_size: LIVE_ROWS,
     stats,
+    curve: { slope: curve.slope, intercept: curve.intercept },
     rows: board.map(radarRow),
     live: liveRows(snapshot),
   };
@@ -1016,6 +1136,13 @@ export function boardIssue(board: BoardRow[], snapshot: Snapshot): string | null
     if (steps.length < 3 || steps.length > 12) return `${r.slug} has ${steps.length} farm steps`;
     for (const s of steps) if (s.length < 20 || s.length > 600) return `${r.slug} has a farm step of ${s.length} characters`;
     if (!Number.isSafeInteger(r.implied_value_usd) || r.implied_value_usd <= 0) return `${r.slug} has implied value ${r.implied_value_usd}`;
+    const v = r.farm_verdict;
+    if (typeof v !== 'object' || v === null) return `${r.slug} has no farm verdict`;
+    if (v.verdict !== 'farm now' && v.verdict !== 'marginal' && v.verdict !== 'skip') return `${r.slug} has farm verdict ${JSON.stringify(v.verdict)}`;
+    if (!(v.gas_usd >= 0) || !(v.capital_usd > 0) || !(v.hold_days >= 1) || !(v.tx_count >= 1) || !(v.hours_per_week > 0) || !(v.ev_per_dollar > 0)) {
+      return `${r.slug} has impossible farm economics: $${v.capital_usd} capital, ${v.tx_count} tx, ${v.hours_per_week} h/wk, EV/dollar ${v.ev_per_dollar}`;
+    }
+    if (v.reason.length < 20 || v.reason.length > 600) return `${r.slug} has a farm reason of ${v.reason.length} characters`;
   }
   return null;
 }

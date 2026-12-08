@@ -77,6 +77,24 @@ a { color: var(--accent); }
 .stat span { display: block; margin-top: 2px; color: var(--muted); font-size: 11px; white-space: nowrap; }
 .stat .note { color: var(--muted); }
 
+/* --- Odds-calibration strip: held-out AUC/Brier with a plain read. --- */
+.calibration {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--step-2) var(--step-3);
+  margin-top: var(--step-4); padding: var(--step-2) var(--step-3);
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius-panel);
+  font-size: 13px; color: var(--muted);
+}
+.calibration .cal-main { display: inline-flex; align-items: center; gap: var(--step-2); min-width: 0; }
+.calibration b { font-weight: 600; color: var(--ink); }
+.calibration .cal-flag {
+  flex: none; width: 18px; height: 18px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
+  font-family: var(--font-num); font-size: 12px; font-weight: 700;
+  background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok);
+}
+.calibration.weak .cal-flag.hot { background: color-mix(in srgb, var(--negative) 18%, transparent); color: var(--negative); }
+.calibration.weak b { color: var(--negative); }
+.calibration .cal-side { margin-left: auto; display: inline-flex; gap: var(--step-3); white-space: nowrap; }
+
 /* --- Integrity strip: every protocol accounted for. --- */
 .integrity {
   display: flex; flex-wrap: wrap; align-items: center; gap: var(--step-2) var(--step-3);
@@ -146,11 +164,18 @@ td.rk b { color: var(--ink); font-weight: 600; }
 .pill.strong { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
 .pill.solid { background: color-mix(in srgb, var(--ok) 16%, transparent); color: var(--ok); }
 .pill.thin { background: #1d2739; color: var(--muted); }
-.pill.marginal { color: var(--negative); }
+.pill.marginal { background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--accent); }
+.pill.skip { background: #1d2739; color: var(--muted); }
 .pill.wl { background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent); }
 .pill.early { background: color-mix(in srgb, #5b87d4 18%, transparent); color: #9dbbef; }
 td .neg { color: var(--negative); }
 td .pos { color: var(--ok); }
+
+/* --- Verdict + rank-stability cells. --- */
+.verdict-cell { display: grid; gap: 3px; min-width: 150px; }
+.verdict-cell .verdict-top { display: flex; align-items: center; gap: var(--step-2); }
+.verdict-cell .sub { white-space: nowrap; }
+td.stab { font-family: var(--font-num); font-variant-numeric: tabular-nums; white-space: nowrap; color: var(--muted); font-size: 13px; }
 
 .empty { padding: var(--step-7) var(--step-5); text-align: center; display: grid; gap: var(--step-3); justify-items: center; }
 .empty p { color: var(--muted); }
