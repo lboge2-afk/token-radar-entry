@@ -60,24 +60,51 @@
 
   // ---------- the model, rederived in the page from data.js fields ----------
 
-  function clamp01(x) { return Math.min(1, Math.max(0, x)); }
-  function logit(x) { return Math.log(x / (1 - x)); }
   function expit(x) { return 1 / (1 + Math.exp(-x)); }
 
-  // The launch-odds chain, exactly lib/model.ts's OddsModel.factor: the peer share speaks first,
-  // age decay and 7-day freshness move it, blended on the logit scale with blend weight w.
-  function oddsTerms(r) {
-    var halfLife = M.age_half_life_days || 540;
-    var ageFor = (r.age_days === null || r.age_days === undefined) ? halfLife : r.age_days;
-    var ageFactor = Math.pow(0.5, ageFor / halfLife);
+  // The launch-odds chain, exactly lib/model.ts's OddsModel.factor: the shipped spec (scaler,
+  // logistic weights, Platt a,b) turns a protocol's features into a calibrated probability. The
+  // page recomputes it from the row's own fields so the audit checks the whole chain.
+  function oddsModel() { return DATA.odds_model || null; }
+  // The feature constants behind the spec, identical to lib/model.ts's.
+  var MAJOR_CHAINS = ['Ethereum', 'Arbitrum', 'Binance', 'Base', 'Solana', 'Avalanche', 'Polygon', 'Optimism'];
+  var NAME_VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+  var NAME_WRAPPER = /\b(wrapped|staked|staking)\b/i;
+  var NAME_BRACKET = /\{[^}]*\}/;
+  function oddsFeaturesOf(r) {
+    var spec = oddsModel();
+    var cats = spec.features.filter(function (f) { return f.indexOf('cat:') === 0; }).map(function (f) { return f.slice(4); });
+    var chains = r.chains || [];
+    var age = (r.age_days === null || r.age_days === undefined) ? null : r.age_days;
     var ch = (typeof r.change_7d === 'number' && isFinite(r.change_7d)) ? r.change_7d : 0;
-    var freshFactor = 1 + (Math.max(-50, Math.min(100, ch)) / 100) * 0.5;
-    var ageSignal = clamp01(ageFactor);
-    var freshSignal = clamp01((freshFactor - 0.75) / 0.75);
-    var combined = clamp01(0.5 * ageSignal + 0.5 * freshSignal);
-    var w = (M.odds_blend_weight === undefined) ? 0.5 : M.odds_blend_weight;
-    var odds = expit((1 - w) * logit(clamp01(r.odds_peer_share)) + w * logit(0.02 + 0.96 * combined));
-    return { ageFactor: ageFactor, freshFactor: freshFactor, odds: odds };
+    return [
+      Math.log10(Math.max(r.tvl_usd, 1)) / 10,
+      Math.max(-50, Math.min(100, ch)) / 100,
+      (age === null ? 730 : age) / 5000,
+      age === null ? 1 : 0,
+      Math.min(chains.length, 8) / 8,
+      chains.filter(function (c) { return MAJOR_CHAINS.indexOf(c) >= 0; }).length / 8,
+      chains.length === 1 && chains[0] === 'Ethereum' ? 1 : 0,
+      NAME_VERSIONED.test(r.name) ? 1 : 0,
+      NAME_WRAPPER.test(r.name) ? 1 : 0,
+      NAME_BRACKET.test(r.name) ? 1 : 0,
+      /\d/.test(r.name) ? 1 : 0
+    ].concat(cats.map(function (c) { return (r.category || 'Other') === c ? 1 : 0; }))
+      .concat(MAJOR_CHAINS.map(function (c) { return chains.indexOf(c) >= 0 ? 1 : 0; }));
+  }
+  function oddsTerms(r) {
+    var spec = oddsModel();
+    if (!spec || !spec.weights || r.odds_score_z === undefined) {
+      // No shipped spec (stale page): trust the row's own numbers.
+      return { odds: r.odds, scoreZ: 0, contributions: r.odds_contributions || [] };
+    }
+    var x = oddsFeaturesOf(r);
+    var z = 0;
+    for (var j = 0; j < x.length; j++) z += spec.weights[j] * ((x[j] - spec.scaler_mu[j]) / spec.scaler_sd[j]);
+    var clip = spec.logit_clip || 6;
+    z = Math.max(-clip, Math.min(clip, z));
+    var odds = expit(spec.platt_a * z + spec.platt_b);
+    return { odds: odds, scoreZ: z, contributions: r.odds_contributions || [] };
   }
 
   // The size curve: implied = round(tvl x exp(intercept + slope x ln(tvl)) x odds). The page uses
@@ -323,15 +350,22 @@
 
   // ---------- static chrome ----------
 
-  // The odds model's calibration read, from the held-out stats alone. AUC near 0.5 means the ranks
-  // separate tokened from pre-token barely better than a coin: the page then says so and leans on
-  // the rank ranges instead of the point ranks.
+  // The odds model's calibration read, from the held-out stats alone. AUC 0.5 means the score
+  // separates tokened from pre-token no better than a coin; the page says so and leans on the rank
+  // ranges instead of the point ranks. Bands: >= 0.75 strong, >= 0.65 moderate, else weak.
+  function aucBand(auc) {
+    if (!(auc > 0)) return 'none';
+    if (auc >= 0.75) return 'strong';
+    if (auc >= 0.65) return 'moderate';
+    return 'weak';
+  }
   function aucRead(auc) {
-    if (!(auc > 0)) return 'odds model untested \u2014 treat ranks as ranges';
-    if (auc < 0.55) return 'odds model AUC ' + auc.toFixed(2) + ' \u2014 weak, barely better than a coin flip: treat ranks as ranges';
-    if (auc < 0.65) return 'odds model AUC ' + auc.toFixed(2) + ' \u2014 fair: ranks are a coarse ordering, use the ranges';
-    if (auc < 0.75) return 'odds model AUC ' + auc.toFixed(2) + ' \u2014 good: ranks hold, check the range per row';
-    return 'odds model AUC ' + auc.toFixed(2) + ' \u2014 strong: ranks are dependable';
+    var band = aucBand(auc);
+    var v = 'odds model AUC ' + auc.toFixed(2);
+    if (band === 'none') return 'odds model untested \u2014 treat ranks as ranges';
+    if (band === 'weak') return v + ' \u2014 weak, barely better than a coin flip: treat ranks as ranges';
+    if (band === 'moderate') return v + ' \u2014 moderate: a real signal, use the range per row';
+    return v + ' \u2014 strong: ranks are dependable';
   }
   function brierRead(brier) {
     var base = 0.25; // the coin-flip baseline: guessing 50/50 on a balanced set scores 0.25
@@ -342,17 +376,25 @@
   }
   function calibration() {
     var auc = S.odds_auc;
-    var weak = !(auc > 0) || auc < 0.55;
+    var band = aucBand(auc);
+    var folds = S.odds_auc_folds || [];
+    var foldsText = folds.length ? ' \u00b7 5 folds: ' + folds.map(function (a) { return a.toFixed(2); }).join(' / ') : '';
+    var calMean = S.odds_cal_mean;
+    var baseRate = S.odds_base_rate;
+    var calText = (typeof calMean === 'number' && typeof baseRate === 'number')
+      ? ' \u00b7 mean odds ' + Math.round(calMean * 100) + '% vs ' + Math.round(baseRate * 100) + '% of the snapshot holding tokens'
+      : '';
     var widths = DATA.rows.map(function (r) { return r.rank_high - r.rank_low + 1; });
     var med = widths.slice().sort(function (a, b) { return a - b; })[Math.floor(widths.length / 2)] || 1;
     var moved = DATA.rows.filter(function (r) { return String(r.rank_stability || '').indexOf('volatile') >= 0; }).length;
-    return el('section', { class: 'calibration' + (weak ? ' weak' : ''), 'aria-label': 'Odds model calibration' },
+    return el('section', { class: 'calibration ' + band, 'aria-label': 'Odds model calibration' },
       el('div', { class: 'cal-main' },
-        el('span', { class: 'cal-flag' + (weak ? ' hot' : ''), text: weak ? '!' : '\u2713' }),
+        el('span', { class: 'cal-flag', 'aria-hidden': 'true', text: band === 'strong' ? '\u2713' : band === 'moderate' ? '~' : band === 'weak' ? '!' : '?' }),
         el('b', { text: aucRead(auc) }),
         el('span', { class: 'sub', text: brierRead(S.odds_brier) })
       ),
       el('div', { class: 'cal-side' },
+        el('span', { text: 'group 5-fold CV by category' + foldsText + calText }),
         el('span', { text: 'median rank range \u00b1' + Math.ceil(med / 2) + ' places' }),
         el('span', { text: moved + ' of ' + DATA.rows.length + ' ranks volatile to \u00b1' + (M.sensitivity_pct || 10) + '% TVL' })
       )
@@ -369,7 +411,7 @@
         el('p', { class: 'model-line' },
           'Pre-token protocols ranked by implied value. ',
           el('span', { class: 'formula', text: 'implied = round( tvl \u00d7 exp(' + S.intercept + ' + ' + S.slope + ' \u00b7 ln tvl) \u00d7 odds )' }),
-          ' \u2014 Huber size curve \u00d7 peer-group launch odds.'
+          ' \u2014 Huber size curve \u00d7 Platt-calibrated logistic launch odds.'
         )
       ),
       el('div', { class: 'evidence-stats' },
@@ -492,7 +534,7 @@
         el('td', { class: 'num', text: fmtAge(r.age_days) }),
         el('td', null, el('div', { class: 'odds-cell' },
           el('span', { class: 'num odds-num', text: Math.round(r.odds * 100) + '%' }),
-          el('span', { class: 'sub', text: 'age ' + terms.ageFactor.toFixed(2) })
+          el('span', { class: 'sub', text: 'score ' + (typeof terms.scoreZ === 'number' ? terms.scoreZ.toFixed(2) : 'n/a') })
         )),
         el('td', { class: 'num stab', title: r.rank_stability || '', text: rankStability(r) }),
         el('td', null, verdictCell(r))
@@ -587,11 +629,13 @@
   function whyItRanks(r, terms, fv) {
     var bits = [];
     bits.push('TVL of ' + fmtUsd(r.tvl_usd) + ' puts the size curve at ' + fmtUsd(r.size_curve_value));
-    bits.push('peer group \u201c' + r.peer_group + '\u201d has ' + r.tokened_peers + '/' + r.peers + ' already tokened, so launch odds land at ' + Math.round(r.odds * 100) + '%');
-    if (r.age_days === null || r.age_days === undefined) bits.push('age unknown, odds fall back to the half-life');
-    else if (terms.ageFactor >= 0.7) bits.push('young at ' + fmtAge(r.age_days) + ', the age term works for it');
-    else bits.push(fmtAge(r.age_days) + ' old, the age term works against it');
-    if (typeof r.change_7d === 'number' && r.change_7d !== 0) bits.push('TVL ' + fmtPct(r.change_7d) + ' in 7d feeds the freshness term');
+    var top = (terms.contributions || []).slice(0, 2).map(function (c) {
+      return c.feature + ' ' + (c.contribution >= 0 ? '+' : '\u2212') + Math.abs(c.contribution).toFixed(2);
+    }).join(', ');
+    if (top) bits.push('launch odds ' + Math.round(r.odds * 100) + '%, driven by ' + top);
+    if (typeof terms.scoreZ === 'number' && terms.scoreZ !== 0) bits.push('logistic score ' + terms.scoreZ.toFixed(2) + ' reads through the Platt calibration');
+    if (r.age_days === null || r.age_days === undefined) bits.push('age unknown, the missing-age term speaks for it');
+    if (typeof r.change_7d === 'number' && r.change_7d !== 0) bits.push('TVL ' + fmtPct(r.change_7d) + ' in 7d feeds the momentum term');
     bits.push('implied ' + fmtUsd(r.implied_value_usd) + ' \u2192 rank #' + r.rank);
     return 'Why it ranks here: ' + bits.join('; ') + '. ' + fv.reason;
   }
@@ -617,20 +661,28 @@
     dialog.appendChild(el('p', { class: 'why', text: whyItRanks(r, terms, fv) }));
 
     // The model's terms.
+    var contribs = terms.contributions || [];
+    var contribRows = contribs.map(function (c) {
+      return el('div', null,
+        el('span', { text: c.feature }),
+        el('b', { class: c.contribution >= 0 ? 'pos' : 'neg', text: (c.contribution >= 0 ? '+' : '\u2212') + Math.abs(c.contribution).toFixed(2) + ' logits' })
+      );
+    });
     dialog.appendChild(el('section', { class: 'detail-section' },
       el('h3', { text: 'The model\u2019s terms' }),
       el('div', { class: 'terms' },
         el('div', null, el('span', { text: 'Size-curve predicted mcap' }), el('b', { text: fmtUsd(r.size_curve_value) })),
         el('div', null, el('span', { text: 'Size-curve value per TVL $' }), el('b', { text: fmtX(r.size_curve_value / r.tvl_usd) })),
-        el('div', null, el('span', { text: 'Peer group' }), el('b', { class: 'num', style: 'font-size:12px', text: r.peer_group })),
-        el('div', null, el('span', { text: 'Peers tokened' }), el('b', { text: r.tokened_peers + ' / ' + r.peers + ' \u2192 prior ' + Math.round(r.odds_peer_share * 100) + '%' })),
-        el('div', null, el('span', { text: 'Age decay term (' + (M.age_half_life_days || 540) + 'd half-life)' }), el('b', { text: terms.ageFactor.toFixed(3) })),
-        el('div', null, el('span', { text: 'Freshness term (7d ' + fmtPct(r.change_7d) + ')' }), el('b', { text: terms.freshFactor.toFixed(3) })),
-        el('div', null, el('span', { text: 'Launch odds, blended' }), el('b', { class: 'hl', text: Math.round(r.odds * 100) + '%' })),
+        el('div', null, el('span', { text: 'Logistic score (35 standardized features)' }), el('b', { text: typeof terms.scoreZ === 'number' ? terms.scoreZ.toFixed(3) : 'n/a' })),
+        el('div', null, el('span', { text: 'Platt-calibrated launch odds' }), el('b', { class: 'hl', text: Math.round(r.odds * 100) + '%' })),
         el('div', null, el('span', { text: 'Implied value = mcap \u00d7 odds' }), el('b', { class: 'hl', text: fmtUsd(r.implied_value_usd) })),
         el('div', null, el('span', { text: 'EV per TVL dollar' }), el('b', { text: fmtX(evPerTvl(r)) }))
       ),
-      el('span', { class: 'term-help', text: 'Odds blend the peer prior with age and freshness on a logit scale (weight ' + ((M.odds_blend_weight === undefined) ? 0.5 : M.odds_blend_weight) + '). The page recomputes odds as ' + (terms.odds * 100).toFixed(1) + '% and implied as ' + fmtUsd(r._implied_calc) + ', matching the board: ' + (Math.abs(terms.odds - r.odds) < 1e-4 && r._implied_calc === r.implied_value_usd ? 'yes.' : 'no \u2014 the data may be stale.') })
+      contribRows.length ? el('div', { class: 'terms contribs' },
+        el('h4', { text: 'What moves the odds (logit points)' }),
+        contribRows
+      ) : null,
+      el('span', { class: 'term-help', text: 'Odds come from a 35-feature L2 logistic regression over snapshot features (size, momentum, age, chains, name shape, category), Platt-calibrated so the board\u2019s mean odds match the snapshot\u2019s token rate. The page recomputes odds as ' + (terms.odds * 100).toFixed(1) + '% and implied as ' + fmtUsd(r._implied_calc) + ', matching the board: ' + (Math.abs(terms.odds - r.odds) < 1e-4 && r._implied_calc === r.implied_value_usd ? 'yes.' : 'no \u2014 the data may be stale.') })
     ));
 
     // Rank confidence.

@@ -89,11 +89,17 @@ a { color: var(--accent); }
 .calibration .cal-flag {
   flex: none; width: 18px; height: 18px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center;
   font-family: var(--font-num); font-size: 12px; font-weight: 700;
-  background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok);
+  background: color-mix(in srgb, var(--muted) 18%, transparent); color: var(--muted);
 }
-.calibration.weak .cal-flag.hot { background: color-mix(in srgb, var(--negative) 18%, transparent); color: var(--negative); }
+/* Bands: strong = green, moderate = amber (the theme's accent), weak = red. */
+.calibration.strong .cal-flag { background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok); }
+.calibration.strong b { color: var(--ok); }
+.calibration.moderate .cal-flag { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
+.calibration.moderate b { color: var(--accent); }
+.calibration.weak .cal-flag { background: color-mix(in srgb, var(--negative) 18%, transparent); color: var(--negative); }
 .calibration.weak b { color: var(--negative); }
 .calibration .cal-side { margin-left: auto; display: inline-flex; gap: var(--step-3); white-space: nowrap; }
+.calibration .cal-side span:empty { display: none; }
 
 /* --- Integrity strip: every protocol accounted for. --- */
 .integrity {
@@ -217,6 +223,10 @@ td.stab { font-family: var(--font-num); font-variant-numeric: tabular-nums; whit
 .terms span { color: var(--muted); }
 .terms b { font-family: var(--font-num); font-weight: 600; font-variant-numeric: tabular-nums; text-align: right; }
 .terms b.hl { color: var(--accent); }
+.terms.contribs { margin-top: var(--step-3); padding-top: var(--step-3); border-top: 1px solid var(--border); }
+.terms.contribs h4 { margin: 0 0 var(--step-2); color: var(--muted); font-size: 11px; letter-spacing: 0.05em; text-transform: uppercase; }
+.terms b.pos { color: var(--ok); }
+.terms b.neg { color: var(--negative); }
 .term-help { display: block; color: var(--muted); font-size: 12px; margin-top: var(--step-2); }
 .verdict-line { display: flex; align-items: center; gap: var(--step-2); margin-top: var(--step-2); font-size: 14px; }
 .steps { margin: 0; padding: 0; list-style: none; display: grid; gap: var(--step-2); counter-reset: step; }

@@ -14,14 +14,17 @@
 //      whales, so the curve is steeply negative). The curve predicts each pre-token protocol's
 //      implied market cap from its live peers' pricing, with a Huber prediction interval per row.
 //
-//   2. Peer-group launch odds. Within each category x TVL-bucket peer group, the share of peers
-//      that already launched a token is an empirical prior that a pre-token member launches next.
-//      The prior is blended with an age factor (young = likelier: the inverse of the starter's
-//      maturity term) and a freshness factor from seven-day TVL growth. Held-out quality is reported
-//      as leave-one-out AUC and Brier score on the live set.
+//   2. Launch odds. A hand-rolled L2 logistic regression over snapshot-derived features - log10 TVL,
+//      7-day change, age and its missingness, chain count/breadth, name structure, one-hot category
+//      and major-chain flags - trained on the whole snapshot (label: has a token already; the
+//      pre-token protocols are the negatives). The raw score
+//      is mapped to a calibrated probability by Platt scaling fit on held-out out-of-fold scores, so
+//      the board's odds average to the snapshot's own 416/758 base rate. Held-out quality is group
+//      5-fold CV by category - each fold refits scaler, logistic and calibrator without the held-out
+//      categories - reported as per-fold and pooled AUC and Brier in the dashboard's calibration strip.
 //
-// The board ranks on expected value: size-curve value x odds, rounded. 200 bootstrap refits of the
-// curve give each row a 90% rank range; a +/-10% TVL sensitivity re-check shows which ranks are
+// The board ranks on expected value: size-curve value x calibrated odds, rounded. 200 bootstrap refits
+// of the curve give each row a 90% rank range; a +/-10% TVL sensitivity re-check shows which ranks are
 // stable to the input itself. Every row also carries its farm verdict, computed from the farm plan's
 // own arithmetic - gas per transaction on the protocol's first chain, the transactions the hold
 // window needs, capital and its share of the pool, weekly hours, and expected value per dollar
@@ -58,8 +61,10 @@ export interface ModelConstants {
   bootstrap_runs: number;
   bootstrap_ci: number;
   sensitivity_pct: number;
-  age_half_life_days: number;
-  odds_blend_weight: number;
+  odds_lambda: number;
+  odds_iters: number;
+  odds_lr: number;
+  odds_logit_clip: number;
   farm_engagement_multiple: number;
   farm_setup_minutes: number;
   farm_weekly_minutes: number;
@@ -71,15 +76,17 @@ export const MODEL: ModelConstants = {
   bootstrap_runs: 200,
   bootstrap_ci: 90,
   sensitivity_pct: 10,
-  age_half_life_days: 540,
-  odds_blend_weight: 0.5,
+  odds_lambda: 0.002,
+  odds_iters: 4000,
+  odds_lr: 0.5,
+  odds_logit_clip: 6,
   farm_engagement_multiple: 8,
   farm_setup_minutes: 30,
   farm_weekly_minutes: 40,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2';
+export const MODEL_VERSION = 'radar-3';
 
 /** How many rows the board carries at least: inside the gate's 100..4000, above the watchlist's 40. */
 export const BOARD_MIN_ROWS = 200;
@@ -141,12 +148,8 @@ export interface BoardRow {
     log_ratio_lo: number;
     log_ratio_hi: number;
     odds: number;
-    odds_peer_share: number;
-    odds_age_factor: number;
-    odds_fresh_factor: number;
-    peer_group: string;
-    peers: number;
-    tokened_peers: number;
+    odds_score_z: number;
+    odds_contributions: { feature: string; contribution: number; value: number }[];
     rank_low: number;
     rank_high: number;
     rank_stability: string;
@@ -172,10 +175,8 @@ export interface RadarRow {
   implied_value_usd: number;
   size_curve_value: number;
   odds: number;
-  odds_peer_share: number;
-  peer_group: string;
-  peers: number;
-  tokened_peers: number;
+  odds_score_z: number;
+  odds_contributions: { feature: string; contribution: number; value: number }[];
   rank_low: number;
   rank_high: number;
   rank_stability: string;
@@ -194,6 +195,30 @@ export interface LiveRow {
   change_7d: number | null;
 }
 
+/**
+ * The launch-odds model at full precision, shipped beside the curve so the page recomputes each row's
+ * odds exactly: feature names in order, the standardizer's mean/sd, the L2 logistic weights, and the
+ * Platt calibration a,b that maps a clipped logit score to the calibrated probability.
+ */
+export interface OddsModelSpec {
+  features: string[];
+  scaler_mu: number[];
+  scaler_sd: number[];
+  weights: number[];
+  platt_a: number;
+  platt_b: number;
+  logit_clip: number;
+}
+
+/** A group 5-fold CV fold's held-out read: AUC and Brier on the calibrated out-of-fold odds. */
+export interface OddsFold {
+  fold: number;
+  n: number;
+  positives: number;
+  auc: number;
+  brier: number;
+}
+
 /** The fit's own summary, attached to the radar object and shown in the dashboard. */
 export interface FitStats {
   slope: number;
@@ -203,7 +228,10 @@ export interface FitStats {
   loo_spearman: number;
   odds_auc: number;
   odds_brier: number;
-  odds_groups: number;
+  odds_auc_folds: number[];
+  odds_brier_folds: number[];
+  odds_base_rate: number;
+  odds_cal_mean: number;
   protocols_seen: number;
   watchlist_count: number;
   early_pre_token: number;
@@ -224,6 +252,8 @@ export interface RadarData {
   stats: FitStats;
   /** The curve's full-precision coefficients: the page recomputes implied values exactly, not from the rounded stats. */
   curve: { slope: number; intercept: number };
+  /** The launch-odds model at full precision: the page recomputes every row's odds exactly. */
+  odds_model: OddsModelSpec;
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -440,131 +470,322 @@ export function curveValue(curve: SizeCurve, tvl: number): { value: number; fitt
   };
 }
 
-/** TVL buckets, in dollars: the peer grid's second axis. */
-const TVL_BUCKETS: { label: string; min: number }[] = [
-  { label: '<50M', min: 0 },
-  { label: '50-300M', min: 50_000_000 },
-  { label: '300M-1B', min: 300_000_000 },
-  { label: '>1B', min: 1_000_000_000 },
-];
-
-function tvlBucketLabel(tvl: number): string {
-  for (let i = TVL_BUCKETS.length - 1; i >= 0; i--) {
-    if (tvl >= TVL_BUCKETS[i]!.min) return TVL_BUCKETS[i]!.label;
-  }
-  return TVL_BUCKETS[0]!.label;
-}
-
-/** The peer group's key: category (or 'Other') x TVL bucket. */
-export function peerGroupOf(p: SnapshotProtocol): string {
-  return `${p.category ?? 'Other'} | ${tvlBucketLabel(p.tvl_usd)}`;
-}
-
-/** Laplace-smoothed share of tokened peers, so an all-pre-token group is a small prior, not zero. */
-function laplaceShare(tokened: number, peers: number): number {
-  return (tokened + 1) / (peers + 2);
-}
-
-/** One protocol's launch-odds factors. */
+/** The launch-odds feature vector: one protocol, snapshot-derived features only. */
 export interface OddsFactor {
   odds: number;
-  peerShare: number;
-  ageFactor: number;
-  freshFactor: number;
-  group: string;
-  peers: number;
-  tokenedPeers: number;
+  scoreZ: number;
+  contributions: { feature: string; contribution: number; value: number }[];
+}
+
+const MAJOR_CHAINS = ['Ethereum', 'Arbitrum', 'Binance', 'Base', 'Solana', 'Avalanche', 'Polygon', 'Optimism'];
+/** A name ending in a release number reads as a sub-pool: more likely pre-token bookkeeping. */
+const NAME_VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+/** A wrapped or staked receipt is another protocol's position, not a fresh project. */
+const NAME_WRAPPER = /\b(wrapped|staked|staking)\b/i;
+/** A braced suffix marks a specific pool of a parent protocol. */
+const NAME_BRACKET = /\{[^}]*\}/;
+/** The one-hot categories: the snapshot's most common names, ties broken alphabetically. */
+const ODDS_KEEP_CATEGORIES = 16;
+/** Contribution rows shipped per board row: the strongest few, not all 35. */
+const ODDS_TOP_CONTRIBUTIONS = 6;
+
+/** The 35 features in their fixed order: 11 numeric/flags, 16 category one-hots, 8 chain flags. */
+function oddsFeatureNames(categories: string[]): string[] {
+  return [
+    'log10_tvl',
+    'change_7d_clip',
+    'age_k_days',
+    'age_missing',
+    'chain_count',
+    'chain_major',
+    'eth_only',
+    'name_versioned',
+    'name_wrapper',
+    'name_bracket',
+    'name_has_digit',
+    ...categories.map((c) => `cat:${c}`),
+    ...MAJOR_CHAINS.map((c) => `chain:${c}`),
+  ];
+}
+
+/** One protocol's feature values, in oddsFeatureNames order. */
+function oddsFeatures(p: SnapshotProtocol, asOf: string, categories: string[]): number[] {
+  const age = ageDays(asOf, p.listed_at);
+  const change = finite(p.change_7d, 0);
+  return [
+    Math.log10(Math.max(p.tvl_usd, 1)) / 10,
+    Math.max(-50, Math.min(100, change)) / 100,
+    (age ?? 730) / 5000,
+    age === null ? 1 : 0,
+    Math.min(p.chains.length, 8) / 8,
+    p.chains.filter((c) => MAJOR_CHAINS.includes(c)).length / 8,
+    p.chains.length === 1 && p.chains[0] === 'Ethereum' ? 1 : 0,
+    NAME_VERSIONED.test(p.name) ? 1 : 0,
+    NAME_WRAPPER.test(p.name) ? 1 : 0,
+    NAME_BRACKET.test(p.name) ? 1 : 0,
+    /\d/.test(p.name) ? 1 : 0,
+    ...categories.map((c) => ((p.category ?? 'Other') === c ? 1 : 0)),
+    ...MAJOR_CHAINS.map((c) => (p.chains.includes(c) ? 1 : 0)),
+  ];
+}
+
+/** The one-hot category list: the snapshot's most common category names, ties alphabetical. */
+function topCategoryNames(protocols: SnapshotProtocol[]): string[] {
+  const counts = new Map<string, number>();
+  for (const p of protocols) {
+    const c = p.category ?? 'Other';
+    counts.set(c, (counts.get(c) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .slice(0, ODDS_KEEP_CATEGORIES)
+    .map(([c]) => c);
 }
 
 /**
- * The launch-odds model over the whole snapshot. Built once, then queried per protocol so every row
- * of the board gets its odds from the same peer groups.
+ * Deterministic group folds: categories ordered by size (ties alphabetical), dealt round-robin into
+ * five folds so every protocol of one category sits in the same fold.
+ */
+function categoryFolds(protocols: SnapshotProtocol[]): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const p of protocols) {
+    const c = p.category ?? 'Other';
+    counts.set(c, (counts.get(c) ?? 0) + 1);
+  }
+  const cats = [...counts.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)).map(([c]) => c);
+  const foldOf = new Map<string, number>();
+  cats.forEach((c, i) => foldOf.set(c, i % 5));
+  return foldOf;
+}
+
+/** Feature means and standard deviations, so every weight lives in comparable units. */
+function fitScaler(rows: number[][]): { mu: number[]; sd: number[] } {
+  const d = rows[0]!.length;
+  const mu = new Array<number>(d).fill(0);
+  const sd = new Array<number>(d).fill(0);
+  for (const r of rows) for (let j = 0; j < d; j++) mu[j]! += r[j]! / rows.length;
+  for (const r of rows) for (let j = 0; j < d; j++) sd[j]! += (r[j]! - mu[j]!) ** 2 / rows.length;
+  for (let j = 0; j < d; j++) sd[j] = Math.sqrt(sd[j]!) || 1;
+  return { mu, sd };
+}
+
+/**
+ * L2-regularized logistic regression by full-batch gradient descent, no intercept (the Platt bias
+ * term plays that role). Plain, dependency-free, and deterministic: a fixed iteration count on a
+ * convex objective.
+ */
+function fitLogistic(X: number[][], y: number[], lambda: number, iters: number, lr: number): number[] {
+  const n = X.length;
+  const d = X[0]!.length;
+  const w = new Array<number>(d).fill(0);
+  for (let it = 0; it < iters; it++) {
+    const g = new Array<number>(d).fill(0);
+    for (let i = 0; i < n; i++) {
+      let z = 0;
+      const xi = X[i]!;
+      for (let j = 0; j < d; j++) z += w[j]! * xi[j]!;
+      const e = 1 / (1 + Math.exp(-z)) - y[i]!;
+      for (let j = 0; j < d; j++) g[j]! += e * xi[j]!;
+    }
+    for (let j = 0; j < d; j++) w[j] -= lr * (g[j]! / n + lambda * w[j]!);
+  }
+  return w;
+}
+
+/** The model's raw logit score for one standardized feature row. */
+function rawScore(spec: OddsModelSpec, xs: number[]): number {
+  let z = 0;
+  for (let j = 0; j < xs.length; j++) z += spec.weights[j]! * xs[j]!;
+  return z;
+}
+
+/** The logit of a probability in (0,1). */
+function logitOf(p: number): number {
+  return Math.log(p / (1 - p));
+}
+
+/** A logit kept inside +/- clip: the calibration never sees runaway scores. */
+function clipLogit(z: number, clip: number): number {
+  return Math.max(-clip, Math.min(clip, z));
+}
+
+/** The Platt map: a scaled, shifted logistic over the clipped score. */
+function plattApply(a: number, b: number, z: number): number {
+  return 1 / (1 + Math.exp(-(a * z + b)));
+}
+
+/**
+ * Platt scaling fit by gradient descent on log-loss against smoothed targets (Platt's own
+ * regularization: (n+ + 1)/(n+ + 2) and 1/(n- + 2)), with a held above zero so the map stays
+ * monotone. Two numbers ship - a and b - so the page reproduces the calibration exactly.
+ */
+function fitPlatt(z: number[], y: number[]): { a: number; b: number } {
+  const n = z.length;
+  const nPos = y.reduce((s, v) => s + v, 0);
+  const nNeg = n - nPos;
+  const hiTarget = (nPos + 1) / (nPos + 2);
+  const loTarget = 1 / (nNeg + 2);
+  let a = 1;
+  let b = -1;
+  const lr = 0.5;
+  for (let it = 0; it < 20000; it++) {
+    let ga = 0;
+    let gb = 0;
+    for (let i = 0; i < n; i++) {
+      const p = plattApply(a, b, z[i]!);
+      const e = p - (y[i]! === 1 ? hiTarget : loTarget);
+      ga += e * z[i]!;
+      gb += e;
+    }
+    a = Math.max(1e-6, a - lr * (ga / n + 1e-4 * a));
+    b -= lr * (gb / n);
+  }
+  return { a, b };
+}
+
+/** AUC by pairwise concordance of positives over negatives: 1 is a perfect separator, 0.5 a coin flip. */
+function aucOf(scores: number[], labels: number[]): number {
+  let concordant = 0;
+  let pairs = 0;
+  for (let i = 0; i < scores.length; i++) {
+    if (labels[i] !== 1) continue;
+    for (let j = 0; j < scores.length; j++) {
+      if (labels[j] !== 0) continue;
+      pairs += 1;
+      if (scores[i]! > scores[j]!) concordant += 1;
+      else if (scores[i] === scores[j]) concordant += 0.5;
+    }
+  }
+  return pairs === 0 ? 0.5 : concordant / pairs;
+}
+
+/** Brier score: the mean squared error of probabilities against 0/1 labels; a coin flip scores 0.25. */
+function brierOf(ps: number[], labels: number[]): number {
+  return mean(ps.map((p, i) => (p - labels[i]!) ** 2));
+}
+
+/**
+ * Group 5-fold CV by category over the whole snapshot. Pass 1: each fold refits the scaler and the
+ * logistic on the other categories' protocols and scores the held-out fold, filling the out-of-fold
+ * pool. Pass 2: each fold's Platt map fits on that completed pool - every score in it comes from a
+ * model that never saw the fold - so no fold calibrates itself. Returns the out-of-fold scores, the
+ * nested calibrated probabilities, the per-fold reads, and the full-pool Platt map that ships.
+ */
+function crossValidateOdds(
+  protocols: SnapshotProtocol[],
+  asOf: string,
+  categories: string[],
+  model: ModelConstants,
+): { oof: number[]; nested: number[]; platt: { a: number; b: number }; folds: OddsFold[] } {
+  const foldOf = categoryFolds(protocols);
+  const labels = protocols.map((p) => (isPreToken(p) ? 0 : 1));
+  const feats = protocols.map((p) => oddsFeatures(p, asOf, categories));
+  const foldsOf = [0, 1, 2, 3, 4].map((k) => {
+    const train: number[] = [];
+    const test: number[] = [];
+    for (let i = 0; i < protocols.length; i++) (foldOf.get(protocols[i]!.category ?? 'Other') === k ? test : train).push(i);
+    return { train, test };
+  });
+  // Pass 1: out-of-fold scores from per-fold scaler + logistic refits.
+  const oof: number[] = new Array(protocols.length).fill(0);
+  for (const { train, test } of foldsOf) {
+    if (train.length === 0 || test.length === 0) continue;
+    const scaler = fitScaler(train.map((i) => feats[i]!));
+    const w = fitLogistic(
+      train.map((i) => feats[i]!.map((v, j) => (v - scaler.mu[j]!) / scaler.sd[j]!)),
+      train.map((i) => labels[i]!),
+      model.odds_lambda,
+      model.odds_iters,
+      model.odds_lr,
+    );
+    const foldSpec: OddsModelSpec = {
+      features: oddsFeatureNames(categories),
+      scaler_mu: scaler.mu,
+      scaler_sd: scaler.sd,
+      weights: w,
+      platt_a: 1,
+      platt_b: 0,
+      logit_clip: model.odds_logit_clip,
+    };
+    for (const i of test) oof[i] = clipLogit(rawScore(foldSpec, feats[i]!.map((v, j) => (v - scaler.mu[j]!) / scaler.sd[j]!)), model.odds_logit_clip);
+  }
+  // Pass 2: nested per-fold Platt maps, each fit on the completed out-of-fold pool, so a fold's
+  // calibration reads only scores from outside it. This is the honest calibrated read.
+  const nested: number[] = new Array(protocols.length).fill(0.5);
+  const folds: OddsFold[] = [];
+  for (const { fold, train, test } of foldsOf) {
+    if (train.length === 0 || test.length === 0) continue;
+    const { a, b } = fitPlatt(train.map((i) => oof[i]!), train.map((i) => labels[i]!));
+    const cal = test.map((i) => plattApply(a, b, oof[i]!));
+    test.forEach((i, j) => { nested[i] = cal[j]!; });
+    folds.push({
+      fold,
+      n: test.length,
+      positives: test.reduce((s, i) => s + labels[i]!, 0),
+      auc: round4(aucOf(cal, test.map((i) => labels[i]!))),
+      brier: round4(brierOf(cal, test.map((i) => labels[i]!))),
+    });
+  }
+  const platt = fitPlatt(oof, labels);
+  return { oof, nested, platt, folds };
+}
+
+/**
+ * The launch-odds model over the whole snapshot: an L2 logistic score standardized over all 758
+ * protocols, mapped to a calibrated probability by the Platt map fit on the out-of-fold scores.
+ * Built once, then queried per protocol so every row of the board gets its odds from the same fit.
  */
 export class OddsModel {
-  private groups = new Map<string, { peers: number; tokened: number }>();
   private asOf: string;
-  private model: ModelConstants;
+  private categories: string[];
+  readonly spec: OddsModelSpec;
+  readonly cv: { nested: number[]; folds: OddsFold[]; auc: number; brier: number; baseRate: number };
 
   constructor(protocols: SnapshotProtocol[], asOf: string, model: ModelConstants) {
     this.asOf = asOf;
-    this.model = model;
-    for (const p of protocols) {
-      const key = peerGroupOf(p);
-      const g = this.groups.get(key) ?? { peers: 0, tokened: 0 };
-      g.peers += 1;
-      if (!isPreToken(p)) g.tokened += 1;
-      this.groups.set(key, g);
-    }
-  }
-
-  /** The number of peer groups the model fits. */
-  get groupCount(): number {
-    return this.groups.size;
-  }
-
-  /** One protocol's launch odds: peer prior, age decay and freshness, blended on a logit scale. */
-  factor(p: SnapshotProtocol): OddsFactor {
-    const key = peerGroupOf(p);
-    const g = this.groups.get(key) ?? { peers: 1, tokened: 0 };
-    const peerShare = laplaceShare(g.tokened, g.peers);
-    const age = ageDays(this.asOf, p.listed_at);
-    const ageFor = age ?? this.model.age_half_life_days;
-    // Young = likelier: a half-life decay, 1.0 at listing, 0.5 at the half-life.
-    const ageFactor = Math.pow(0.5, ageFor / this.model.age_half_life_days);
-    const change = finite(p.change_7d, 0);
-    const freshFactor = 1 + (Math.max(-50, Math.min(100, change)) / 100) * 0.5;
-    // Blend on the logit scale: the peer prior speaks first, age and freshness move it.
-    const logit = (x: number) => Math.log(x / (1 - x));
-    const expit = (x: number) => 1 / (1 + Math.exp(-x));
-    const ageSignal = clamp01(ageFactor); // 0..1, 1 = brand new
-    const freshSignal = clamp01((freshFactor - 0.75) / 0.75); // 0..1 over the useful range
-    const combined = clamp01(0.5 * ageSignal + 0.5 * freshSignal);
-    const w = this.model.odds_blend_weight;
-    const blended = expit((1 - w) * logit(clamp01(peerShare)) + w * logit(0.02 + 0.96 * combined));
-    return {
-      odds: clamp01(blended),
-      peerShare,
-      ageFactor,
-      freshFactor,
-      group: key,
-      peers: g.peers,
-      tokenedPeers: g.tokened,
+    this.categories = topCategoryNames(protocols);
+    const categories = this.categories;
+    const feats = protocols.map((p) => oddsFeatures(p, asOf, categories));
+    const scaler = fitScaler(feats);
+    const labels = protocols.map((p) => (isPreToken(p) ? 0 : 1));
+    const weights = fitLogistic(
+      feats.map((x) => x.map((v, j) => (v - scaler.mu[j]!) / scaler.sd[j]!)),
+      labels,
+      model.odds_lambda,
+      model.odds_iters,
+      model.odds_lr,
+    );
+    const cv = crossValidateOdds(protocols, asOf, categories, model);
+    this.spec = {
+      features: oddsFeatureNames(categories),
+      scaler_mu: scaler.mu,
+      scaler_sd: scaler.sd,
+      weights,
+      platt_a: cv.platt.a,
+      platt_b: cv.platt.b,
+      logit_clip: model.odds_logit_clip,
+    };
+    this.cv = {
+      nested: cv.nested,
+      folds: cv.folds,
+      auc: round4(aucOf(cv.nested, labels)),
+      brier: round4(brierOf(cv.nested, labels)),
+      baseRate: round4(mean(labels)),
     };
   }
-}
 
-function clamp01(x: number): number {
-  return Math.min(1, Math.max(0, x));
-}
-
-/**
- * Held-out odds quality, leave-one-out on the live set: each live protocol's peer groups are refit
- * without itself, then AUC (tokened vs pre-token concordance) and Brier score are computed on the
- * held-out odds. AUC 1 / Brier 0 is a perfect separator.
- */
-export function oddsQuality(protocols: SnapshotProtocol[], asOf: string, model: ModelConstants): { auc: number; brier: number; groups: number } {
-  const live = protocols.filter((p) => p.tvl_usd > 0);
-  if (live.length < 20) return { auc: 0.5, brier: 1, groups: 0 };
-  const scores: { score: number; tokened: number }[] = [];
-  for (const held of live) {
-    const rest = protocols.filter((q) => q.slug !== held.slug);
-    const odds = new OddsModel(rest, asOf, model);
-    scores.push({ score: odds.factor(held).odds, tokened: isPreToken(held) ? 0 : 1 });
+  /** One protocol's launch odds: the calibrated probability, its raw score, and where that came from. */
+  factor(p: SnapshotProtocol): OddsFactor {
+    const x = oddsFeatures(p, this.asOf, this.categories);
+    const xs = x.map((v, j) => (v - this.spec.scaler_mu[j]!) / this.spec.scaler_sd[j]!);
+    const z = clipLogit(rawScore(this.spec, xs), this.spec.logit_clip);
+    const contributions = this.spec.features
+      .map((feature, j) => ({ feature, contribution: xs[j]! * this.spec.weights[j]!, value: x[j]! }))
+      .sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution))
+      .slice(0, ODDS_TOP_CONTRIBUTIONS)
+      .map((c) => ({ feature: c.feature, contribution: round4(c.contribution), value: round4(c.value) }));
+    return { odds: plattApply(this.spec.platt_a, this.spec.platt_b, z), scoreZ: round4(z), contributions };
   }
-  const pos = scores.filter((s) => s.tokened === 1);
-  const neg = scores.filter((s) => s.tokened === 0);
-  let concordant = 0;
-  let pairs = 0;
-  for (const a of pos) {
-    for (const b of neg) {
-      pairs += 1;
-      if (a.score > b.score) concordant += 1;
-      else if (a.score === b.score) concordant += 0.5;
-    }
-  }
-  const auc = pairs === 0 ? 0.5 : concordant / pairs;
-  const brier = mean(scores.map((s) => (s.score - s.tokened) ** 2));
-  return { auc, brier, groups: new OddsModel(protocols, asOf, model).groupCount };
 }
 
 /**
@@ -653,7 +874,7 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
  * value rankable pre-token protocols below the watchlist floor, capped so the board stays inside the
  * gate's row window. Ranks on expected value, not TVL.
  */
-function buildBoardCore(snapshot: Snapshot, model: ModelConstants): { board: BoardRow[]; curve: SizeCurve } {
+function buildBoardCore(snapshot: Snapshot, model: ModelConstants): { board: BoardRow[]; curve: SizeCurve; odds: OddsModel } {
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   // The watchlist is the floor: every slug, even one the snapshot no longer carries (it cannot, but
@@ -757,12 +978,8 @@ function buildBoardCore(snapshot: Snapshot, model: ModelConstants): { board: Boa
       log_ratio_lo: round4(s.logLo),
       log_ratio_hi: round4(s.logHi),
       odds: s.of.odds,
-      odds_peer_share: round4(s.of.peerShare),
-      odds_age_factor: round4(s.of.ageFactor),
-      odds_fresh_factor: round4(s.of.freshFactor),
-      peer_group: s.of.group,
-      peers: s.of.peers,
-      tokened_peers: s.of.tokenedPeers,
+      odds_score_z: s.of.scoreZ,
+      odds_contributions: s.of.contributions,
       rank_low: s.rankLo,
       rank_high: s.rankHi,
       rank_stability: s.label,
@@ -772,7 +989,7 @@ function buildBoardCore(snapshot: Snapshot, model: ModelConstants): { board: Boa
     farm_steps: farmSteps(s.p, s.age).map(stepText),
     farm_verdict: farmVerdict(s.p, s.age, s.expected, model),
   }));
-  return { board, curve };
+  return { board, curve, odds };
 }
 
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
@@ -979,10 +1196,8 @@ export function radarRow(row: BoardRow): RadarRow {
     implied_value_usd: row.implied_value_usd,
     size_curve_value: row.model.size_curve_value,
     odds: row.model.odds,
-    odds_peer_share: row.model.odds_peer_share,
-    peer_group: row.model.peer_group,
-    peers: row.model.peers,
-    tokened_peers: row.model.tokened_peers,
+    odds_score_z: row.model.odds_score_z,
+    odds_contributions: row.model.odds_contributions,
     rank_low: row.model.rank_low,
     rank_high: row.model.rank_high,
     rank_stability: row.model.rank_stability,
@@ -1037,12 +1252,11 @@ function bootstrapCurves(protocols: SnapshotProtocol[], runs: number, winsorPct:
  * renders without recomputing the model.
  */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
-  const { board, curve } = buildBoardCore(snapshot, model);
+  const { board, curve, odds: radarOdds } = buildBoardCore(snapshot, model);
 
   // Held-out quality of both halves, stated in the dashboard's model panel and the dossier.
   const liveFit = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
   const loo = leaveOneOutSpearman(liveFit);
-  const oddsQ = oddsQuality(snapshot.protocols, snapshot.as_of, model);
   const early_size = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const stats: FitStats = {
     slope: round4(curve.slope),
@@ -1050,9 +1264,12 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     n_fit: curve.n,
     r_squared: round4(curve.r_squared),
     loo_spearman: round4(loo),
-    odds_auc: round4(oddsQ.auc),
-    odds_brier: round4(oddsQ.brier),
-    odds_groups: oddsQ.groups,
+    odds_auc: radarOdds.cv.auc,
+    odds_brier: radarOdds.cv.brier,
+    odds_auc_folds: radarOdds.cv.folds.map((f) => f.auc),
+    odds_brier_folds: radarOdds.cv.folds.map((f) => f.brier),
+    odds_base_rate: radarOdds.cv.baseRate,
+    odds_cal_mean: round4(mean(radarOdds.cv.nested)),
     protocols_seen: snapshot.protocols.length,
     watchlist_count: snapshot.watchlist.length,
     early_pre_token: early_size,
@@ -1071,6 +1288,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     live_size: LIVE_ROWS,
     stats,
     curve: { slope: curve.slope, intercept: curve.intercept },
+    odds_model: radarOdds.spec,
     rows: board.map(radarRow),
     live: liveRows(snapshot),
   };
