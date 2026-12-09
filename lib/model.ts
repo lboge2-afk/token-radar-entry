@@ -15,8 +15,10 @@
 //      implied market cap from its live peers' pricing, with a Huber prediction interval per row.
 //
 //   2. Launch odds. A hand-rolled L2 logistic regression over snapshot-derived features - log10 TVL,
-//      7-day change, age and its missingness, chain count/breadth, name structure, one-hot category
-//      and major-chain flags - trained on the whole snapshot (label: has a token already; the
+//      the category residual (how far a protocol's log10 TVL sits from its category's median: value
+//      relative to peers, not absolute size), 7-day change, age and its missingness, chain
+//      count/breadth, name structure, one-hot category and major-chain flags - trained on the whole
+//      snapshot (label: has a token already; the
 //      pre-token protocols are the negatives). The raw score
 //      is mapped to a calibrated probability by Platt scaling fit on held-out out-of-fold scores, so
 //      the board's odds average to the snapshot's own 416/758 base rate. Held-out quality is group
@@ -86,7 +88,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-3';
+export const MODEL_VERSION = 'radar-4';
 
 /** How many rows the board carries at least: inside the gate's 100..4000, above the watchlist's 40. */
 export const BOARD_MIN_ROWS = 200;
@@ -208,6 +210,7 @@ export interface OddsModelSpec {
   platt_a: number;
   platt_b: number;
   logit_clip: number;
+  cat_median_log_tvl: { [category: string]: number };
 }
 
 /** A group 5-fold CV fold's held-out read: AUC and Brier on the calibrated out-of-fold odds. */
@@ -486,13 +489,12 @@ const NAME_WRAPPER = /\b(wrapped|staked|staking)\b/i;
 const NAME_BRACKET = /\{[^}]*\}/;
 /** The one-hot categories: the snapshot's most common names, ties broken alphabetically. */
 const ODDS_KEEP_CATEGORIES = 16;
-/** Contribution rows shipped per board row: the strongest few, not all 35. */
-const ODDS_TOP_CONTRIBUTIONS = 6;
 
-/** The 35 features in their fixed order: 11 numeric/flags, 16 category one-hots, 8 chain flags. */
+/** The 36 features in their fixed order: 12 numeric/flags, 16 category one-hots, 8 chain flags. */
 function oddsFeatureNames(categories: string[]): string[] {
   return [
     'log10_tvl',
+    'cat_resid',
     'change_7d_clip',
     'age_k_days',
     'age_missing',
@@ -508,12 +510,34 @@ function oddsFeatureNames(categories: string[]): string[] {
   ];
 }
 
+/**
+ * The category-residual feature: log10 TVL minus the median log10 TVL of the protocol's own
+ * category, at the standard /10 scale. It prices a protocol against its category's peers - a $40M
+ * Dex is large among DEXes, tiny among L1s - which raw log10 TVL cannot say. Category medians come
+ * from the whole snapshot (not the training fold only): the median is a distribution constant, not
+ * a label, so it leaks nothing about which protocols launched.
+ */
+function categoryMedianLogTvl(protocols: SnapshotProtocol[]): Map<string, number> {
+  const buckets = new Map<string, number[]>();
+  for (const p of protocols) {
+    const c = p.category ?? 'Other';
+    const xs = buckets.get(c);
+    if (xs === undefined) buckets.set(c, [Math.log10(Math.max(p.tvl_usd, 1))]);
+    else xs.push(Math.log10(Math.max(p.tvl_usd, 1)));
+  }
+  const medians = new Map<string, number>();
+  for (const [c, xs] of buckets) medians.set(c, percentile(xs, 50));
+  return medians;
+}
+
 /** One protocol's feature values, in oddsFeatureNames order. */
-function oddsFeatures(p: SnapshotProtocol, asOf: string, categories: string[]): number[] {
+function oddsFeatures(p: SnapshotProtocol, asOf: string, categories: string[], catMedian: Map<string, number>): number[] {
   const age = ageDays(asOf, p.listed_at);
   const change = finite(p.change_7d, 0);
+  const resid = Math.log10(Math.max(p.tvl_usd, 1)) - (catMedian.get(p.category ?? 'Other') ?? 0);
   return [
     Math.log10(Math.max(p.tvl_usd, 1)) / 10,
+    resid / 10,
     Math.max(-50, Math.min(100, change)) / 100,
     (age ?? 730) / 5000,
     age === null ? 1 : 0,
@@ -676,10 +700,11 @@ function crossValidateOdds(
   asOf: string,
   categories: string[],
   model: ModelConstants,
+  catMedian: Map<string, number>,
 ): { oof: number[]; nested: number[]; platt: { a: number; b: number }; folds: OddsFold[] } {
   const foldOf = categoryFolds(protocols);
   const labels = protocols.map((p) => (isPreToken(p) ? 0 : 1));
-  const feats = protocols.map((p) => oddsFeatures(p, asOf, categories));
+  const feats = protocols.map((p) => oddsFeatures(p, asOf, categories, catMedian));
   const foldsOf = [0, 1, 2, 3, 4].map((k) => {
     const train: number[] = [];
     const test: number[] = [];
@@ -706,6 +731,7 @@ function crossValidateOdds(
       platt_a: 1,
       platt_b: 0,
       logit_clip: model.odds_logit_clip,
+      cat_median_log_tvl: {},
     };
     for (const i of test) oof[i] = clipLogit(rawScore(foldSpec, feats[i]!.map((v, j) => (v - scaler.mu[j]!) / scaler.sd[j]!)), model.odds_logit_clip);
   }
@@ -738,6 +764,7 @@ function crossValidateOdds(
 export class OddsModel {
   private asOf: string;
   private categories: string[];
+  private catMedian: Map<string, number>;
   readonly spec: OddsModelSpec;
   readonly cv: { nested: number[]; folds: OddsFold[]; auc: number; brier: number; baseRate: number };
 
@@ -745,7 +772,9 @@ export class OddsModel {
     this.asOf = asOf;
     this.categories = topCategoryNames(protocols);
     const categories = this.categories;
-    const feats = protocols.map((p) => oddsFeatures(p, asOf, categories));
+    const catMedian = categoryMedianLogTvl(protocols);
+    this.catMedian = catMedian;
+    const feats = protocols.map((p) => oddsFeatures(p, asOf, categories, catMedian));
     const scaler = fitScaler(feats);
     const labels = protocols.map((p) => (isPreToken(p) ? 0 : 1));
     const weights = fitLogistic(
@@ -755,7 +784,7 @@ export class OddsModel {
       model.odds_iters,
       model.odds_lr,
     );
-    const cv = crossValidateOdds(protocols, asOf, categories, model);
+    const cv = crossValidateOdds(protocols, asOf, categories, model, catMedian);
     this.spec = {
       features: oddsFeatureNames(categories),
       scaler_mu: scaler.mu,
@@ -764,6 +793,7 @@ export class OddsModel {
       platt_a: cv.platt.a,
       platt_b: cv.platt.b,
       logit_clip: model.odds_logit_clip,
+      cat_median_log_tvl: Object.fromEntries(catMedian),
     };
     this.cv = {
       nested: cv.nested,
@@ -776,13 +806,12 @@ export class OddsModel {
 
   /** One protocol's launch odds: the calibrated probability, its raw score, and where that came from. */
   factor(p: SnapshotProtocol): OddsFactor {
-    const x = oddsFeatures(p, this.asOf, this.categories);
+    const x = oddsFeatures(p, this.asOf, this.categories, this.catMedian);
     const xs = x.map((v, j) => (v - this.spec.scaler_mu[j]!) / this.spec.scaler_sd[j]!);
     const z = clipLogit(rawScore(this.spec, xs), this.spec.logit_clip);
     const contributions = this.spec.features
       .map((feature, j) => ({ feature, contribution: xs[j]! * this.spec.weights[j]!, value: x[j]! }))
       .sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution))
-      .slice(0, ODDS_TOP_CONTRIBUTIONS)
       .map((c) => ({ feature: c.feature, contribution: round4(c.contribution), value: round4(c.value) }));
     return { odds: plattApply(this.spec.platt_a, this.spec.platt_b, z), scoreZ: round4(z), contributions };
   }

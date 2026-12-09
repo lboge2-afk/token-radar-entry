@@ -13,6 +13,7 @@
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
 
+import { spawnSync } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +33,15 @@ function arg(name: string, fallback: string): string {
   if (at >= 0 && at + 1 < process.argv.length) return process.argv[at + 1]!;
   const withEquals = process.argv.find((a) => a.startsWith(`--${name}=`));
   return withEquals === undefined ? fallback : withEquals.slice(name.length + 3);
+}
+
+/** A child process the build needs; a failure exits, the output streams to ours. */
+function run(cmd: string, args: string[]): void {
+  const res = spawnSync(cmd, args, { stdio: 'inherit' });
+  if (res.error !== undefined || res.status !== 0) {
+    process.stderr.write(`token radar: ${cmd} failed (status ${String(res.status)}): the dashboard could not be built\n`);
+    process.exit(1);
+  }
 }
 
 const inputArg = arg('input', '/input');
@@ -61,6 +71,7 @@ function copyFiles(from: string, to: string): string[] {
   const copied: string[] = [];
   for (const name of readdirSync(from)) {
     if (name.startsWith('.')) continue;
+    if (name === 'app.js') continue; // built by terser below, not copied
     const path = join(from, name);
     if (!statSync(path).isFile()) continue;
     copyFileSync(path, join(to, name));
@@ -69,6 +80,10 @@ function copyFiles(from: string, to: string): string[] {
   return copied;
 }
 
+// The dossier's text cap (65,536 bytes) must hold every dashboard file whole, so app.js ships
+// minified: terser (a build tool, not a page dependency) squeezes the readable dashboard/app.js
+// (~54 KB) to ~33 KB without touching its strings or logic. The other two files copy as they are.
+run('terser', [join(here, 'dashboard', 'app.js'), '-c', 'passes=2', '-m', '-o', join(out, 'dashboard', 'app.js')]);
 copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
 const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
 if (shots.length < 3) {
