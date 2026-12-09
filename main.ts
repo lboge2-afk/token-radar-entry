@@ -83,6 +83,7 @@ function copyFiles(from: string, to: string): string[] {
 // The dossier's text cap (65,536 bytes) must hold every dashboard file whole, so app.js ships
 // minified: terser (a build tool, not a page dependency) squeezes the readable dashboard/app.js
 // (~54 KB) to ~33 KB without touching its strings or logic. The other two files copy as they are.
+mkdirSync(join(out, 'dashboard'), { recursive: true }); // terser does not create its -o directory
 run('terser', [join(here, 'dashboard', 'app.js'), '-c', 'passes=2', '-m', '-o', join(out, 'dashboard', 'app.js')]);
 copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
 const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));

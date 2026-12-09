@@ -363,7 +363,7 @@ function brierRead(brier) {
  if (!(brier > 0)) return 'Brier n/a';
  var skill = 1 - brier / base;
  var pct = Math.abs(Math.round(skill * 100));
- return 'Brier ' + brier.toFixed(2) + ' (' + (skill >= 0 ? '' : '\u2212') + pct + '% vs the 0.25 coin-flip baseline)';
+ return 'Brier ' + brier.toFixed(2) + ' (' + (skill >= 0 ? '+' + pct + '% better than' : '\u2212' + pct + '% worse than') + ' the 0.25 coin-flip baseline)';
 }
 function calStrip() {
  var auc = S.odds_auc;
@@ -385,7 +385,7 @@ function calStrip() {
   el('span', { class: 'sub', text: brierRead(S.odds_brier) })
  ),
  el('div', { class: 'cal-side' },
-  el('span', { text: 'group 5-fold CV by category' + foldsText + calText }),
+  el('span', { text: 'held out in group 5-fold CV by category' + foldsText + calText }),
   el('span', { text: 'median rank range \u00b1' + Math.ceil(med / 2) + ' places' }),
   el('span', { text: moved + ' of ' + DATA.rows.length + ' ranks volatile to \u00b1' + (M.sensitivity_pct || 10) + '% TVL' })
  )
@@ -784,7 +784,7 @@ function openD(slug) {
   el('div', null, el('span', { text: 'Weekly time (' + setupMin + ' one-off minutes \u00f7 ' + Math.max(1, Math.round(fv.hold_days / 7)) + ' wk + ' + weeklyMin + ' min/wk)' }), el('b', { text: fv.hours_per_week.toFixed(2) + ' h/wk' })),
   el('div', null, el('span', { text: 'Expected value: ' + mult + '\u00d7 implied \u00f7 TVL (' + fmtUsd(r.implied_value_usd) + ' \u00f7 ' + fmtUsd(r.tvl_usd) + ')' }), el('b', { text: 'EV/dollar ' + fv.ev_per_dollar.toFixed(2) + 'x' })),
   el('div', null, el('span', { text: 'Expected on the $' + fv.capital_usd + ' at that EV' }), el('b', { class: 'hl', text: '~$' + Math.round(fv.capital_usd * fv.ev_per_dollar) })),
-  el('div', null, el('span', { text: 'Verdict bands: farm now \u2265 2x, skip < 1x' }), el('b', { text: fv.verdict }))
+  el('div', null, el('span', { text: 'Verdict bands: farm now \u2265 2.0x, marginal 1.0\u20132.0x, skip < 1.0x' }), el('b', { text: fv.verdict }))
  ),
  el('span', { class: 'term-help', text: 'Every number here recomputes the farm plan itself: ' + fv.tx_count + ' transactions at ' + chainOf(r) + '\u2019s gas, $' + fv.capital_usd + ' locked for ' + fv.hold_days + ' days \u2248 ' + fv.hours_per_week.toFixed(1) + ' h/wk. The page\u2019s copy of this verdict matches the board\u2019s: ' + (r.farm_verdict && r.farm_verdict.reason === fv.reason ? 'yes.' : 'no \u2014 the data may be stale.') })
  ));

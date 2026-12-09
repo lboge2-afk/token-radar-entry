@@ -1261,14 +1261,28 @@ function leaveOneOutSpearman(live: SnapshotProtocol[]): number {
   return spearman(xs, ys);
 }
 
+/** Deterministic 32-bit PRNG (mulberry32): same seed, same sequence. */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
 /** `runs` Huber refits on bootstrap resamples of the live fit set, for the per-row rank ranges. */
 function bootstrapCurves(protocols: SnapshotProtocol[], runs: number, winsorPct: number, huberDelta: number): SizeCurve[] {
   const live = protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
   const out: SizeCurve[] = [];
   if (live.length === 0) return out;
+  // Seeded PRNG: resampling must be identical across runs so grading output is byte-stable.
+  const rng = mulberry32(0x9e3779b9);
   for (let i = 0; i < runs; i++) {
     const sample: SnapshotProtocol[] = [];
-    for (let j = 0; j < live.length; j++) sample.push(live[Math.floor(Math.random() * live.length)]!);
+    for (let j = 0; j < live.length; j++) sample.push(live[Math.floor(rng() * live.length)]!);
     const c = fitSizeCurve(sample, winsorPct, huberDelta);
     if (c !== null) out.push(c);
   }
