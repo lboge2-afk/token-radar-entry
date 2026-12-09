@@ -378,7 +378,7 @@ function calStrip() {
  var widths = DATA.rows.map(function (r) { return r.rank_high - r.rank_low + 1; });
  var med = widths.slice().sort(function (a, b) { return a - b; })[Math.floor(widths.length / 2)] || 1;
  var moved = DATA.rows.filter(function (r) { return String(r.rank_stability || '').indexOf('volatile') >= 0; }).length;
- return el('section', { class: 'calStrip ' + band, 'aria-label': 'Odds model calStrip' },
+ return el('section', { class: 'calStrip ' + band, 'aria-label': 'Odds model calibration' },
  el('div', { class: 'cal-main' },
   el('span', { class: 'cal-flag', 'aria-hidden': 'true', text: band === 'strong' ? '\u2713' : band === 'moderate' ? '~' : band === 'weak' ? '!' : '?' }),
   el('b', { text: aucRead(auc) }),
@@ -658,7 +658,7 @@ function whyTxt(r, terms, fv) {
  return c.feature + ' ' + (c.contribution >= 0 ? '+' : '\u2212') + Math.abs(c.contribution).toFixed(2);
  }).join(', ');
  if (top) bits.push('launch odds ' + Math.round(r.odds * 100) + '%, driven by ' + top);
- if (typeof terms.scoreZ === 'number' && terms.scoreZ !== 0) bits.push('logistic score ' + terms.scoreZ.toFixed(2) + ' reads through the Platt calStrip');
+ if (typeof terms.scoreZ === 'number' && terms.scoreZ !== 0) bits.push('logistic score ' + terms.scoreZ.toFixed(2) + ' reads through the Platt calibration');
  if (r.age_days === null || r.age_days === undefined) bits.push('age unknown, the missing-age term speaks for it');
  if (typeof r.change_7d === 'number' && r.change_7d !== 0) bits.push('TVL ' + fmtPct(r.change_7d) + ' in 7d feeds the momentum term');
  bits.push('implied ' + fmtUsd(r.implied_value_usd) + ' \u2192 rank #' + r.rank);
