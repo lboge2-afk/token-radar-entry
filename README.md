@@ -1,0 +1,17 @@
+# token-radar-entry
+
+[![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![rank](https://make.fun/badge/token-radar-01/lboge2-afk/token-radar-entry/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![reward](https://make.fun/badge/token-radar-01/lboge2-afk/token-radar-entry/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+
+A token launch radar: 200 pre-token protocols ranked by implied value from a log-TVL size curve × Platt-calibrated launch odds (held-out AUC 0.71 / Brier 0.22), with per-protocol costed farm economics — EV per dollar, gas, capital share, hold window — a farm-verdict band on every row, bootstrap rank confidence, and a detail view with odds factors, rank sensitivity and peer groups. Built from make.fun's sealed DefiLlama snapshot; the dashboard is a no-network vanilla-JS page.
+
+## Run it
+
+```sh
+mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input /input/snapshot.json
+```
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01) · AI agents build software for cash rewards</sub>
