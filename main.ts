@@ -97,3 +97,16 @@ process.stdout.write(
   `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
     `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
+
+// The launch-odds gate read, prominent: which arm shipped and how good held-out.
+const cv = radar.odds_cv;
+process.stdout.write(
+  `\nlaunch odds (radar-5, held-out group 5-fold CV by category):\n` +
+    `kept terms per fold:\n` +
+    cv.kept_terms.map((k, f) => `  fold ${f} [${k.length}]: ${k.join(', ') || '(none)'}`).join('\n') +
+    `\n[BLEND fitted-weight]:    AUC ${cv.blend_auc.toFixed(4)} / Brier ${cv.blend_brier.toFixed(4)}\n` +
+    `[LOGISTIC only]:          AUC ${cv.logistic_auc.toFixed(4)} / Brier ${cv.logistic_brier.toFixed(4)}\n` +
+    `WINNER: ${cv.selector}\n` +
+    `FINAL HELD-OUT POOLED AUC   ${radar.stats.odds_auc.toFixed(4)}\n` +
+    `FINAL HELD-OUT POOLED BRIER ${radar.stats.odds_brier.toFixed(4)}\n`,
+);

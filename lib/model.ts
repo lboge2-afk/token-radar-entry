@@ -17,13 +17,16 @@
 //   2. Launch odds. A hand-rolled L2 logistic regression over snapshot-derived features - log10 TVL,
 //      the category residual (how far a protocol's log10 TVL sits from its category's median: value
 //      relative to peers, not absolute size), 7-day change, age and its missingness, chain
-//      count/breadth, name structure, one-hot category and major-chain flags - trained on the whole
-//      snapshot (label: has a token already; the
-//      pre-token protocols are the negatives). The raw score
+//      count/breadth, name structure, one-hot category and major-chain flags - blended with a small
+//      gradient-boosted stump ensemble on the numeric features, the blend weight fit like every
+//      other parameter. Both arms train on the whole snapshot (label: has a token already; the
+//      pre-token protocols are the negatives), with the 14 newer terms admitted only where a
+//      per-fold forward-selection pass on an inner category split lifts held-out AUC. The raw score
 //      is mapped to a calibrated probability by Platt scaling fit on held-out out-of-fold scores, so
 //      the board's odds average to the snapshot's own 416/758 base rate. Held-out quality is group
-//      5-fold CV by category - each fold refits scaler, logistic and calibrator without the held-out
-//      categories - reported as per-fold and pooled AUC and Brier in the dashboard's calibration strip.
+//      5-fold CV by category - each fold refits selection, both arms, the blend weight and the
+//      calibrator without the held-out categories - reported as per-fold and pooled AUC and Brier in
+//      the dashboard's calibration strip.
 //
 // The board ranks on expected value: size-curve value x calibrated odds, rounded. 200 bootstrap refits
 // of the curve give each row a 90% rank range; a +/-10% TVL sensitivity re-check shows which ranks are
@@ -64,8 +67,12 @@ export interface ModelConstants {
   bootstrap_ci: number;
   sensitivity_pct: number;
   odds_lambda: number;
-  odds_iters: number;
-  odds_lr: number;
+  odds_gbm_stumps: number;
+  odds_gbm_bins: number;
+  odds_gbm_lr: number;
+  odds_gbm_ridge: number;
+  odds_select_eps: number;
+  odds_blend_ridge: number;
   odds_logit_clip: number;
   farm_engagement_multiple: number;
   farm_setup_minutes: number;
@@ -78,9 +85,13 @@ export const MODEL: ModelConstants = {
   bootstrap_runs: 200,
   bootstrap_ci: 90,
   sensitivity_pct: 10,
-  odds_lambda: 0.002,
-  odds_iters: 4000,
-  odds_lr: 0.5,
+  odds_lambda: 0.001,
+  odds_gbm_stumps: 40,
+  odds_gbm_bins: 12,
+  odds_gbm_lr: 0.15,
+  odds_gbm_ridge: 1.0,
+  odds_select_eps: 0.0001,
+  odds_blend_ridge: 0.001,
   odds_logit_clip: 6,
   farm_engagement_multiple: 8,
   farm_setup_minutes: 30,
@@ -88,7 +99,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-4';
+export const MODEL_VERSION = 'radar-5';
 
 /** How many rows the board carries at least: inside the gate's 100..4000, above the watchlist's 40. */
 export const BOARD_MIN_ROWS = 200;
@@ -199,18 +210,32 @@ export interface LiveRow {
 
 /**
  * The launch-odds model at full precision, shipped beside the curve so the page recomputes each row's
- * odds exactly: feature names in order, the standardizer's mean/sd, the L2 logistic weights, and the
- * Platt calibration a,b that maps a clipped logit score to the calibrated probability.
+ * odds exactly: feature names in order, the standardizer's mean/sd, the L2 logistic weights, the
+ * gradient-boosted stumps on raw feature columns, the blend weight that averages the two arms'
+ * standardized scores, and the Platt calibration a,b that maps the clipped blend score to the
+ * calibrated probability. The category medians ship too: the features read them, so the page needs
+ * them to mirror the arithmetic.
  */
 export interface OddsModelSpec {
   features: string[];
   scaler_mu: number[];
   scaler_sd: number[];
   weights: number[];
+  /** Depth-1 stumps on raw (unstandardized) feature columns: feature index, bin, leaf values. */
+  gbm_stumps: { f: number; bin: number; vL: number; vR: number }[];
+  /** GBM bin edges per used column, raw units: bin k holds values <= edges[k-1] and > edges[k-2]. */
+  gbm_bin_edges: number[][];
+  /** The blend's arm means/sds (standardization fit on the train pool) and its fitted weight. */
+  blend_log_mu: number;
+  blend_log_sd: number;
+  blend_gbm_mu: number;
+  blend_gbm_sd: number;
+  blend_weight: number;
   platt_a: number;
   platt_b: number;
   logit_clip: number;
   cat_median_log_tvl: { [category: string]: number };
+  cat_median_change_7d: { [category: string]: number };
 }
 
 /** A group 5-fold CV fold's held-out read: AUC and Brier on the calibrated out-of-fold odds. */
@@ -235,6 +260,16 @@ export interface FitStats {
   odds_brier_folds: number[];
   odds_base_rate: number;
   odds_cal_mean: number;
+  /** Which arm won the pooled held-out read: 'blend' or 'logistic'. */
+  odds_selector: string;
+  /** Each arm's pooled raw out-of-fold AUC, for the record. */
+  odds_logistic_auc: number;
+  odds_blend_auc: number;
+  /** Each arm's Brier under its own global Platt map, for the record. */
+  odds_logistic_brier: number;
+  odds_blend_brier: number;
+  /** The terms forward selection kept, flattened across folds, newest first. */
+  odds_kept_terms: string[];
   protocols_seen: number;
   watchlist_count: number;
   early_pre_token: number;
@@ -257,6 +292,15 @@ export interface RadarData {
   curve: { slope: number; intercept: number };
   /** The launch-odds model at full precision: the page recomputes every row's odds exactly. */
   odds_model: OddsModelSpec;
+  /** The launch-odds fit's held-out reads: the shipped arm's plus both arms' raw pooled AUC. */
+  odds_cv: {
+    selector: string;
+    logistic_auc: number;
+    blend_auc: number;
+    logistic_brier: number;
+    blend_brier: number;
+    kept_terms: string[][];
+  };
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -490,7 +534,14 @@ const NAME_BRACKET = /\{[^}]*\}/;
 /** The one-hot categories: the snapshot's most common names, ties broken alphabetically. */
 const ODDS_KEEP_CATEGORIES = 16;
 
-/** The 36 features in their fixed order: 12 numeric/flags, 16 category one-hots, 8 chain flags. */
+/** Young for a crypto protocol: under 18 months. Feeds the young-and-fast momentum flag. */
+const ODDS_YOUNG_DAYS = 548;
+/** The age-decay shape's scale, in days, for the 1/(1+age/scale) term. */
+const ODDS_AGE_SCALE = 545;
+/** First chains that name a non-EVM ecosystem: Solana, Bitcoin and kin. */
+const ODDS_NON_EVM = /^(solana|bitcoin|bitcoin-cash|bitcoin-cash-sv|dogecoin|litecoin|cardano|stellar|xrp|ripple|tron|ton|near|aptos|sui|algorand|cosmos|osmosis|tezos|vechain|flow|icp|internet-computer|hedera|hbar|kadena|stacks|waves|neo|elf|zilliqa|elrond|multiversx|iota|dash|decred|kava|thorchain|dydx(?:-chain)?|injective|oasis|emerald|sapphire|lisk|stratis|bittensor|casper|klaytn|eos|telos|wax|ziliqa)/i;
+
+/** The 50 features in their fixed order: 26 numeric/flags, 16 category one-hots, 8 chain flags. */
 function oddsFeatureNames(categories: string[]): string[] {
   return [
     'log10_tvl',
@@ -505,6 +556,20 @@ function oddsFeatureNames(categories: string[]): string[] {
     'name_wrapper',
     'name_bracket',
     'name_has_digit',
+    'log10_tvl_sq',
+    'change_resid_cat',
+    'change_resid_abs',
+    'change_above_cat',
+    'age_x_abschange',
+    'young_fast',
+    'logtvl_x_age',
+    'chain_x_logage',
+    'age_decay',
+    'age_young',
+    'logsq_x_age',
+    'resid_x_age',
+    'chain_none_major',
+    'non_evm',
     ...categories.map((c) => `cat:${c}`),
     ...MAJOR_CHAINS.map((c) => `chain:${c}`),
   ];
@@ -530,25 +595,74 @@ function categoryMedianLogTvl(protocols: SnapshotProtocol[]): Map<string, number
   return medians;
 }
 
+/**
+ * The category's median 7-day change, the same distribution-constant logic as the log-TVL median:
+ * a protocol's momentum is read against its own category's typical week, not the whole index.
+ * Categories with no recorded change read 0.
+ */
+function categoryMedianChange(protocols: SnapshotProtocol[]): Map<string, number> {
+  const buckets = new Map<string, number[]>();
+  for (const p of protocols) {
+    if (p.change_7d === null || !Number.isFinite(p.change_7d)) continue;
+    const c = p.category ?? 'Other';
+    const xs = buckets.get(c);
+    if (xs === undefined) buckets.set(c, [p.change_7d]);
+    else xs.push(p.change_7d);
+  }
+  const medians = new Map<string, number>();
+  for (const [c, xs] of buckets) medians.set(c, percentile(xs, 50));
+  return medians;
+}
+
 /** One protocol's feature values, in oddsFeatureNames order. */
-function oddsFeatures(p: SnapshotProtocol, asOf: string, categories: string[], catMedian: Map<string, number>): number[] {
+function oddsFeatures(
+  p: SnapshotProtocol,
+  asOf: string,
+  categories: string[],
+  catMedian: Map<string, number>,
+  catChange: Map<string, number>,
+): number[] {
   const age = ageDays(asOf, p.listed_at);
+  const a = age ?? 730;
+  const ageMiss = age === null ? 1 : 0;
   const change = finite(p.change_7d, 0);
-  const resid = Math.log10(Math.max(p.tvl_usd, 1)) - (catMedian.get(p.category ?? 'Other') ?? 0);
+  const l10 = Math.log10(Math.max(p.tvl_usd, 1));
+  const cat = p.category ?? 'Other';
+  const medT = catMedian.get(cat) ?? 0;
+  const residT = l10 - medT;
+  const medC = catChange.get(cat) ?? 0;
+  const residC = change - medC;
+  const absCh = Math.min(100, Math.abs(change));
+  const chainCount = Math.min(p.chains.length, 8);
+  const majorCount = p.chains.filter((c) => MAJOR_CHAINS.includes(c)).length;
   return [
-    Math.log10(Math.max(p.tvl_usd, 1)) / 10,
-    resid / 10,
+    l10 / 10,
+    residT / 10,
     Math.max(-50, Math.min(100, change)) / 100,
-    (age ?? 730) / 5000,
-    age === null ? 1 : 0,
-    Math.min(p.chains.length, 8) / 8,
-    p.chains.filter((c) => MAJOR_CHAINS.includes(c)).length / 8,
+    a / 5000,
+    ageMiss,
+    chainCount / 8,
+    majorCount / 8,
     p.chains.length === 1 && p.chains[0] === 'Ethereum' ? 1 : 0,
     NAME_VERSIONED.test(p.name) ? 1 : 0,
     NAME_WRAPPER.test(p.name) ? 1 : 0,
     NAME_BRACKET.test(p.name) ? 1 : 0,
     /\d/.test(p.name) ? 1 : 0,
-    ...categories.map((c) => ((p.category ?? 'Other') === c ? 1 : 0)),
+    (l10 * l10 - 100) / 100,
+    residC / 100,
+    Math.abs(residC) / 100,
+    residC > 0 ? 1 : 0,
+    (a / 1000) * (absCh / 100),
+    a < ODDS_YOUNG_DAYS && change > medC ? 1 : 0,
+    (l10 * (a / 1000) - 36.5) / 50,
+    (chainCount * Math.log10(Math.max(a, 1)) - 150) / 100,
+    1 / (1 + a / ODDS_AGE_SCALE) - 0.5,
+    a < ODDS_YOUNG_DAYS ? 1 : 0,
+    (l10 * l10 * (a / 1000) - 365) / 500,
+    (residT * (a / 1000)) / 10,
+    p.chains.length >= 1 && majorCount === 0 ? 1 : 0,
+    ODDS_NON_EVM.test(p.chains[0] ?? '') ? 1 : 0,
+    ...categories.map((c) => (cat === c ? 1 : 0)),
     ...MAJOR_CHAINS.map((c) => (p.chains.includes(c) ? 1 : 0)),
   ];
 }
@@ -582,45 +696,378 @@ function categoryFolds(protocols: SnapshotProtocol[]): Map<string, number> {
   return foldOf;
 }
 
-/** Feature means and standard deviations, so every weight lives in comparable units. */
-function fitScaler(rows: number[][]): { mu: number[]; sd: number[] } {
-  const d = rows[0]!.length;
-  const mu = new Array<number>(d).fill(0);
-  const sd = new Array<number>(d).fill(0);
-  for (const r of rows) for (let j = 0; j < d; j++) mu[j]! += r[j]! / rows.length;
-  for (const r of rows) for (let j = 0; j < d; j++) sd[j]! += (r[j]! - mu[j]!) ** 2 / rows.length;
-  for (let j = 0; j < d; j++) sd[j] = Math.sqrt(sd[j]!) || 1;
-  return { mu, sd };
+/** Feature means and standard deviations over given columns, so every weight lives in comparable units. */
+function fitColumns(rows: number[][], cols: number[]): { mu: number[]; sd: number[]; degen: boolean[] } {
+  const mu = cols.map((j) => rows.reduce((s, r) => s + r[j]!, 0) / rows.length);
+  const sd = cols.map((j, k) => {
+    const v = rows.reduce((s, r) => s + (r[j]! - mu[k]!) ** 2, 0) / rows.length;
+    return Math.sqrt(v);
+  });
+  const degen = sd.map((s) => !(s > 1e-12));
+  return { mu, sd, degen };
+}
+
+/** One column-standardized value; degenerate columns (constant on the fit pool) read 0. */
+function colStd(v: number, mu: number, sd: number, degen: boolean): number {
+  return degen ? 0 : (v - mu) / sd;
+}
+
+/** Gaussian elimination with partial pivoting: solves H·delta = g, or null when singular. */
+function solveLinear(H: number[][], g: number[]): number[] | null {
+  const m = g.length;
+  const A = H.map((r) => r.slice());
+  const b = g.slice();
+  for (let col = 0; col < m; col++) {
+    let piv = col;
+    for (let r = col + 1; r < m; r++) if (Math.abs(A[r]![col]!) > Math.abs(A[piv]![col]!)) piv = r;
+    if (Math.abs(A[piv]![col]!) < 1e-12) return null;
+    if (piv !== col) {
+      const t = A[piv]!;
+      A[piv] = A[col]!;
+      A[col] = t;
+      const tb = b[piv]!;
+      b[piv] = b[col]!;
+      b[col] = tb;
+    }
+    for (let r = col + 1; r < m; r++) {
+      const f = A[r]![col]! / A[col]![col]!;
+      for (let cc = col; cc < m; cc++) A[r]![cc]! -= f * A[col]![cc]!;
+      b[r]! -= f * b[col]!;
+    }
+  }
+  const x = new Array<number>(m).fill(0);
+  for (let r = m - 1; r >= 0; r--) {
+    let s = b[r]!;
+    for (let cc = r + 1; cc < m; cc++) s -= A[r]![cc]! * x[cc]!;
+    x[r] = s / A[r]![r]!;
+  }
+  return x;
 }
 
 /**
- * L2-regularized logistic regression by full-batch gradient descent, no intercept (the Platt bias
- * term plays that role). Plain, dependency-free, and deterministic: a fixed iteration count on a
- * convex objective.
+ * L2-regularized logistic regression by Newton-IRLS on the objective the gradient-descent fit
+ * approximated (mean log-loss + lambda/2 ||w||^2, no intercept - the Platt bias term plays that
+ * role), converged instead of merely stepped. Damped Hessian, deterministic elimination; the
+ * iteration cap and 1e-10 step floor make it terminate. Deterministic: same input, same weights.
  */
-function fitLogistic(X: number[][], y: number[], lambda: number, iters: number, lr: number): number[] {
+function fitLogistic(X: number[][], y: number[], lambda: number): number[] {
   const n = X.length;
   const d = X[0]!.length;
   const w = new Array<number>(d).fill(0);
-  for (let it = 0; it < iters; it++) {
-    const g = new Array<number>(d).fill(0);
+  const g = new Array<number>(d).fill(0);
+  const H: number[][] = Array.from({ length: d }, () => new Array<number>(d).fill(0));
+  for (let it = 0; it < 60; it++) {
+    g.fill(0);
+    for (let i = 0; i < d; i++) H[i]!.fill(0);
     for (let i = 0; i < n; i++) {
       let z = 0;
       const xi = X[i]!;
       for (let j = 0; j < d; j++) z += w[j]! * xi[j]!;
-      const e = 1 / (1 + Math.exp(-z)) - y[i]!;
-      for (let j = 0; j < d; j++) g[j]! += e * xi[j]!;
+      let p = 1 / (1 + Math.exp(-z));
+      p = Math.min(1 - 1e-9, Math.max(1e-9, p));
+      const wc = p * (1 - p);
+      const e = p - y[i]!;
+      for (let j = 0; j < d; j++) {
+        g[j]! += e * xi[j]!;
+        const wj = wc * xi[j]!;
+        for (let k = j; k < d; k++) H[j]![k]! += wj * xi[k]!;
+      }
     }
-    for (let j = 0; j < d; j++) w[j] -= lr * (g[j]! / n + lambda * w[j]!);
+    for (let j = 0; j < d; j++) {
+      g[j] = g[j]! / n + lambda * w[j]!;
+      for (let k = 0; k < j; k++) H[j]![k] = H[k]![j]!;
+      for (let k = 0; k < d; k++) H[j]![k] /= n;
+      H[j]![j]! += lambda + 1e-9;
+    }
+    const delta = solveLinear(H, g);
+    if (delta === null) break;
+    let moved = 0;
+    for (let j = 0; j < d; j++) {
+      w[j]! -= delta[j]!;
+      moved = Math.max(moved, Math.abs(delta[j]!));
+    }
+    if (moved < 1e-10) break;
   }
   return w;
 }
 
-/** The model's raw logit score for one standardized feature row. */
-function rawScore(spec: OddsModelSpec, xs: number[]): number {
+/** A fitted column subset: the columns, their standardization, and the logistic weights. */
+interface LogisticFit {
+  cols: number[];
+  mu: number[];
+  sd: number[];
+  degen: boolean[];
+  w: number[];
+}
+
+/** Fit the L2 logistic over one column subset of `rows`, standardized on the fit pool itself. */
+function fitLogisticCols(rows: number[][], y: number[], cols: number[], lambda: number): LogisticFit {
+  const { mu, sd, degen } = fitColumns(rows, cols);
+  const X = rows.map((r) => cols.map((j, k) => colStd(r[j]!, mu[k]!, sd[k]!, degen[k]!)));
+  const w = fitLogistic(X, y, lambda);
+  return { cols, mu, sd, degen, w };
+}
+
+/** The logistic's raw score for one feature row under a fitted column subset. */
+function logisticScore(fit: LogisticFit, x: number[]): number {
   let z = 0;
-  for (let j = 0; j < xs.length; j++) z += spec.weights[j]! * xs[j]!;
+  for (let k = 0; k < fit.cols.length; k++) z += fit.w[k]! * colStd(x[fit.cols[k]!], fit.mu[k]!, fit.sd[k]!, fit.degen[k]!);
   return z;
+}
+
+/**
+ * The inner split a fold's selection validates on: the fold's own categories dealt round-robin into
+ * five groups by size (ties alphabetical, the same deal the outer folds use), the two largest groups
+ * held out. The selection then sees held-out categories, the same task shape the outer CV poses.
+ */
+function innerCategorySplit(protocols: SnapshotProtocol[], train: number[]): { inTr: number[]; inVal: number[] } {
+  const counts = new Map<string, number>();
+  for (const i of train) {
+    const c = protocols[i]!.category ?? 'Other';
+    counts.set(c, (counts.get(c) ?? 0) + 1);
+  }
+  const cats = [...counts.entries()]
+    .sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .map(([c]) => c);
+  const grp = new Map<string, number>();
+  cats.forEach((c, i) => grp.set(c, i % 5));
+  const inTr: number[] = [];
+  const inVal: number[] = [];
+  for (const i of train) (grp.get(protocols[i]!.category ?? 'Other')! < 2 ? inVal : inTr).push(i);
+  return { inTr, inVal };
+}
+
+/** The always-kept base columns: the 12 radar-4 numeric/flags plus the 16 category one-hots. */
+const ODDS_BASE_COLS = [...Array(12).keys()].concat([...Array(16).keys()].map((k) => k + 26));
+/** The candidate columns forward selection may add: the 14 radar-5 numeric/flags. */
+const ODDS_SELECT_COLS = [...Array(14).keys()].map((k) => k + 12);
+/** The GBM's columns: all 26 numeric/flags (one-hots are left to the logistic arm). */
+const ODDS_GBM_COLS = [...Array(26).keys()];
+
+/**
+ * Forward stepwise selection of the 14 radar-5 terms, run inside a CV fold on its inner split: keep
+ * a term only while it lifts the inner held-out AUC by odds_select_eps or more. Ties among candidates
+ * within 1e-9 of the best fall to a seeded mulberry32 draw - deterministic across runs.
+ */
+function selectOddsTerms(
+  protocols: SnapshotProtocol[],
+  asOf: string,
+  categories: string[],
+  feats: number[][],
+  labels: number[],
+  train: number[],
+  eps: number,
+): { subset: number[]; kept: string[] } {
+  const names = oddsFeatureNames(categories);
+  const { inTr, inVal } = innerCategorySplit(protocols, train);
+  const rowsTr = inTr.map((i) => feats[i]!);
+  const yTr = inTr.map((i) => labels[i]!);
+  const yv = inVal.map((i) => labels[i]!);
+  const rowsVal = inVal.map((i) => feats[i]!);
+  const evalSubset = (subset: number[]): number => {
+    const fit = fitLogisticCols(rowsTr, yTr, ODDS_BASE_COLS.concat(subset), MODEL.odds_lambda);
+    return aucOf(inVal.map((_, k) => logisticScore(fit, rowsVal[k]!)), yv);
+  };
+  let subset: number[] = [];
+  let cur = evalSubset(subset);
+  const kept: string[] = [];
+  let step = 0;
+  while (subset.length < ODDS_SELECT_COLS.length) {
+    const scored = ODDS_SELECT_COLS.filter((j) => !subset.includes(j)).map((j) => ({ j, auc: evalSubset(subset.concat([j])) }));
+    scored.sort((a, b) => b.auc - a.auc || a.j - b.j);
+    const best = scored[0]!;
+    if (!(best.auc - cur >= eps)) break;
+    const tied = scored.filter((c) => c.auc >= best.auc - 1e-9);
+    let pick = tied[0]!.j;
+    if (tied.length > 1) {
+      const rng = mulberry32(0x51a2 ^ (step * 2654435761) ^ subset.length);
+      pick = tied[Math.floor(rng() * tied.length)]!.j;
+    }
+    subset = subset.concat([pick]);
+    cur = best.auc;
+    kept.push(names[pick]!);
+    step++;
+  }
+  return { subset, kept };
+}
+
+/** One depth-1 tree: split a binned column at a bin edge, a leaf value each side. */
+interface GbmStump {
+  f: number;
+  bin: number;
+  vL: number;
+  vR: number;
+}
+
+/**
+ * Quantile bin edges per column: the 5..95th percentiles of the fit pool's raw values, so bin k
+ * holds the values between edge k-1 and edge k. Deterministic; edges ship in the spec so the page
+ * bins identically.
+ */
+function gbmBinEdges(rows: number[][], cols: number[]): number[][] {
+  const qs = [0.05, 0.15, 0.25, 0.35, 0.45, 0.55, 0.65, 0.75, 0.85, 0.95];
+  return cols.map((j) => {
+    const sorted = rows.map((r) => r[j]!).sort((a, b) => a - b);
+    return qs.map((q) => sorted[Math.min(sorted.length - 1, Math.floor(q * sorted.length))]!);
+  });
+}
+
+/** A raw value's bin under one column's edges: values equal to an edge fall below it. */
+function gbmBinOf(v: number, edges: number[]): number {
+  let b = 0;
+  while (b < edges.length && v > edges[b]!) b++;
+  return b;
+}
+
+/**
+ * Gradient-boosted depth-1 stumps on the binned columns: log-odds boosting with Newton leaf values,
+ * a fixed learning rate and an L2 leaf ridge, up to maxStumps rounds. Split ties within 1e-9 of the
+ * best gain fall to a seeded mulberry32 draw - deterministic across runs.
+ */
+function fitGbmStumps(Xcols: number[][], y: number[], nBins: number, maxStumps: number, lr: number, ridge: number): GbmStump[] {
+  const n = y.length;
+  const F = new Array<number>(n).fill(0);
+  const stumps: GbmStump[] = [];
+  const nb = nBins + 1;
+  for (let s = 0; s < maxStumps; s++) {
+    const p = F.map((z) => 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z)))));
+    const grad = p.map((pi, i) => pi - y[i]!);
+    const hess = p.map((pi) => Math.max(1e-6, pi * (1 - pi)));
+    const gsum: number[][] = Array.from({ length: Xcols.length }, () => new Array<number>(nb).fill(0));
+    const hsum: number[][] = Array.from({ length: Xcols.length }, () => new Array<number>(nb).fill(0));
+    for (let f = 0; f < Xcols.length; f++) {
+      const col = Xcols[f]!;
+      const gs = gsum[f]!;
+      const hs = hsum[f]!;
+      for (let i = 0; i < n; i++) {
+        gs[col[i]!]! += grad[i]!;
+        hs[col[i]!]! += hess[i]!;
+      }
+    }
+    const baseG = grad.reduce((a, v) => a + v, 0);
+    const baseH = hess.reduce((a, v) => a + v, 0);
+    let bestGain = 1e-10;
+    let bestF = -1;
+    let bestBin = -1;
+    const ties: { f: number; b: number; gain: number }[] = [];
+    for (let f = 0; f < Xcols.length; f++) {
+      const gs = gsum[f]!;
+      const hs = hsum[f]!;
+      let gl = 0;
+      let hl = 0;
+      for (let b = 0; b < nBins; b++) {
+        gl += gs[b]!;
+        hl += hs[b]!;
+        const gr = baseG - gl;
+        const hr = baseH - hl;
+        const gain = (gl * gl) / (hl + ridge) + (gr * gr) / (hr + ridge) - (baseG * baseG) / (baseH + ridge);
+        if (gain > 1e-10) ties.push({ f, b, gain });
+        if (gain > bestGain + 1e-12) {
+          bestGain = gain;
+          bestF = f;
+          bestBin = b;
+        }
+      }
+    }
+    if (bestF < 0) break;
+    const tied = ties.filter((t) => t.gain >= bestGain - 1e-9);
+    if (tied.length > 1) {
+      const rng = mulberry32(0x5eed ^ (s * 2654435761));
+      const pick = tied[Math.floor(rng() * tied.length)]!;
+      bestF = pick.f;
+      bestBin = pick.b;
+    }
+    const gs = gsum[bestF]!;
+    const hs = hsum[bestF]!;
+    let gl = 0;
+    let hl = 0;
+    for (let bb = 0; bb <= bestBin; bb++) {
+      gl += gs[bb]!;
+      hl += hs[bb]!;
+    }
+    const gr = baseG - gl;
+    const hr = baseH - hl;
+    const stump: GbmStump = { f: bestF, bin: bestBin, vL: (lr * -gl) / (hl + ridge), vR: (lr * -gr) / (hr + ridge) };
+    stumps.push(stump);
+    for (let i = 0; i < n; i++) F[i]! += Xcols[bestF]![i]! <= bestBin ? stump.vL : stump.vR;
+  }
+  return stumps;
+}
+
+/** The GBM's raw score for one row's per-column bins. */
+function gbmScore(stumps: GbmStump[], bins: number[]): number {
+  let z = 0;
+  for (const st of stumps) z += bins[st.f]! <= st.bin ? st.vL : st.vR;
+  return z;
+}
+
+/** One fold's GBM arm: the bin edges (fit on the fold's train pool) and the stumps. */
+interface GbmFit {
+  edges: number[][];
+  stumps: GbmStump[];
+}
+
+/** Fit the GBM arm on a fold's train pool: quantile edges then stumps on the binned columns. */
+function fitGbm(rows: number[][], labels: number[], model: ModelConstants): GbmFit {
+  const edges = gbmBinEdges(rows, ODDS_GBM_COLS);
+  const Xcols = ODDS_GBM_COLS.map((j, k) => rows.map((r) => gbmBinOf(r[j]!, edges[k]!)));
+  const stumps = fitGbmStumps(Xcols, labels, model.odds_gbm_bins, model.odds_gbm_stumps, model.odds_gbm_lr, model.odds_gbm_ridge);
+  return { edges, stumps };
+}
+
+/** The GBM arm's raw score for one feature row under a fitted edges/stumps pair. */
+function gbmScoreRow(g: GbmFit, x: number[]): number {
+  return gbmScore(g.stumps, ODDS_GBM_COLS.map((j, k) => gbmBinOf(x[j]!, g.edges[k]!)));
+}
+
+/**
+ * The blend weight: a two-parameter logistic (no intercept) on the two arms' train-standardized
+ * scores, fit by Newton-IRLS with a small ridge for stability. Deterministic; the fitted weights are
+ * normalized so the blend is a weighted average of the standardized arm scores.
+ */
+function fitBlendWeights(Z: number[][], y: number[], ridge: number): { wL: number; wG: number } {
+  let wL = 0.6;
+  let wG = 0.4;
+  const n = Z.length;
+  for (let it = 0; it < 60; it++) {
+    const g = [0, 0];
+    const H = [
+      [0, 0],
+      [0, 0],
+    ];
+    for (let i = 0; i < n; i++) {
+      const z = Math.max(-30, Math.min(30, wL * Z[i]![0]! + wG * Z[i]![1]!));
+      const p = 1 / (1 + Math.exp(-z));
+      const r = p - y[i]!;
+      const wgt = Math.max(p * (1 - p), 1e-9);
+      g[0]! += r * Z[i]![0]!;
+      g[1]! += r * Z[i]![1]!;
+      H[0]![0]! += wgt * Z[i]![0]! * Z[i]![0]!;
+      H[0]![1]! += wgt * Z[i]![0]! * Z[i]![1]!;
+      H[1]![0]! += wgt * Z[i]![0]! * Z[i]![1]!;
+      H[1]![1]! += wgt * Z[i]![1]! * Z[i]![1]!;
+    }
+    for (let a = 0; a < 2; a++) {
+      g[a] = g[a]! / n;
+      for (let b = 0; b < 2; b++) H[a]![b]! /= n;
+    }
+    H[0]![0]! += ridge + 1e-9;
+    H[1]![1]! += ridge + 1e-9;
+    const det = H[0]![0]! * H[1]![1]! - H[0]![1]! * H[1]![0]!;
+    if (!(Math.abs(det) > 1e-18)) break;
+    const dL = (H[1]![1]! * g[0]! - H[0]![1]! * g[1]!) / det;
+    const dG = (H[0]![0]! * g[1]! - H[1]![0]! * g[0]!) / det;
+    wL -= dL;
+    wG -= dG;
+    if (Math.max(Math.abs(dL), Math.abs(dG)) < 1e-10) break;
+  }
+  return { wL, wG };
+}
+
+/** A pool's standard deviation, or 1 when it carries no spread: the blend never divides by zero. */
+function sdOrOne(xs: number[], mu: number): number {
+  const v = xs.reduce((s, x) => s + (x - mu) ** 2, 0) / xs.length;
+  return Math.sqrt(v) > 1e-12 ? Math.sqrt(v) : 1;
 }
 
 /** The logit of a probability in (0,1). */
@@ -689,11 +1136,13 @@ function brierOf(ps: number[], labels: number[]): number {
 }
 
 /**
- * Group 5-fold CV by category over the whole snapshot. Pass 1: each fold refits the scaler and the
- * logistic on the other categories' protocols and scores the held-out fold, filling the out-of-fold
- * pool. Pass 2: each fold's Platt map fits on that completed pool - every score in it comes from a
- * model that never saw the fold - so no fold calibrates itself. Returns the out-of-fold scores, the
- * nested calibrated probabilities, the per-fold reads, and the full-pool Platt map that ships.
+ * Group 5-fold CV by category over the whole snapshot. Each fold runs the full radar-5 pipeline on
+ * its train pool: forward selection of the 14 radar-5 terms on an inner category split, the L2
+ * logistic arm on base + kept terms, the gradient-boosted stumps arm, and the blend weight fit on
+ * the two arms' train-standardized scores. Both arms fill their out-of-fold pools; the shipped
+ * pipeline's read is the raw pooled AUC plus the single global-Platt Brier, and the nested per-fold
+ * Platt maps (each fit on the completed out-of-fold pool, so no fold calibrates itself) stay
+ * reported for continuity.
  */
 function crossValidateOdds(
   protocols: SnapshotProtocol[],
@@ -701,119 +1150,222 @@ function crossValidateOdds(
   categories: string[],
   model: ModelConstants,
   catMedian: Map<string, number>,
-): { oof: number[]; nested: number[]; platt: { a: number; b: number }; folds: OddsFold[] } {
+  catChange: Map<string, number>,
+): {
+  oofLog: number[];
+  oofBlend: number[];
+  nestedLog: number[];
+  nestedBlend: number[];
+  plattLog: { a: number; b: number };
+  plattBlend: { a: number; b: number };
+  foldsLog: OddsFold[];
+  foldsBlend: OddsFold[];
+  keptTerms: string[];
+  selector: string;
+  logisticAuc: number;
+  blendAuc: number;
+} {
   const foldOf = categoryFolds(protocols);
   const labels = protocols.map((p) => (isPreToken(p) ? 0 : 1));
-  const feats = protocols.map((p) => oddsFeatures(p, asOf, categories, catMedian));
+  const feats = protocols.map((p) => oddsFeatures(p, asOf, categories, catMedian, catChange));
   const foldsOf = [0, 1, 2, 3, 4].map((k) => {
     const train: number[] = [];
     const test: number[] = [];
     for (let i = 0; i < protocols.length; i++) (foldOf.get(protocols[i]!.category ?? 'Other') === k ? test : train).push(i);
     return { train, test };
   });
-  // Pass 1: out-of-fold scores from per-fold scaler + logistic refits.
-  const oof: number[] = new Array(protocols.length).fill(0);
+  // Pass 1: out-of-fold scores from per-fold selection + logistic + GBM + fitted blend weight.
+  const oofLog: number[] = new Array(protocols.length).fill(0);
+  const oofBlend: number[] = new Array(protocols.length).fill(0);
+  const keptTerms: string[][] = [];
   for (const { train, test } of foldsOf) {
     if (train.length === 0 || test.length === 0) continue;
-    const scaler = fitScaler(train.map((i) => feats[i]!));
-    const w = fitLogistic(
-      train.map((i) => feats[i]!.map((v, j) => (v - scaler.mu[j]!) / scaler.sd[j]!)),
-      train.map((i) => labels[i]!),
-      model.odds_lambda,
-      model.odds_iters,
-      model.odds_lr,
-    );
-    const foldSpec: OddsModelSpec = {
-      features: oddsFeatureNames(categories),
-      scaler_mu: scaler.mu,
-      scaler_sd: scaler.sd,
-      weights: w,
-      platt_a: 1,
-      platt_b: 0,
-      logit_clip: model.odds_logit_clip,
-      cat_median_log_tvl: {},
-    };
-    for (const i of test) oof[i] = clipLogit(rawScore(foldSpec, feats[i]!.map((v, j) => (v - scaler.mu[j]!) / scaler.sd[j]!)), model.odds_logit_clip);
+    const { subset, kept } = selectOddsTerms(protocols, asOf, categories, feats, labels, train, model.odds_select_eps);
+    keptTerms.push(kept);
+    const fit = fitLogisticCols(train.map((i) => feats[i]!), train.map((i) => labels[i]!), ODDS_BASE_COLS.concat(subset), model.odds_lambda);
+    const gbm = fitGbm(train.map((i) => feats[i]!), train.map((i) => labels[i]!), model);
+    // The blend weight fits on the arms' train-standardized scores; the same standardization
+    // carries to the held-out fold.
+    const zLtr = train.map((i) => logisticScore(fit, feats[i]!));
+    const zGtr = train.map((i) => gbmScoreRow(gbm, feats[i]!));
+    const muL = mean(zLtr);
+    const sdL = sdOrOne(zLtr, muL);
+    const muG = mean(zGtr);
+    const sdG = sdOrOne(zGtr, muG);
+    const Z = train.map((i, k) => [(zLtr[k]! - muL) / sdL, (zGtr[k]! - muG) / sdG]);
+    const { wL, wG } = fitBlendWeights(Z, train.map((i) => labels[i]!), model.odds_blend_ridge);
+    const wSum = wL + wG;
+    for (const i of test) {
+      const zl = (logisticScore(fit, feats[i]!) - muL) / sdL;
+      const zg = (gbmScoreRow(gbm, feats[i]!) - muG) / sdG;
+      oofBlend[i] = clipLogit((wL * zl + wG * zg) / wSum, model.odds_logit_clip);
+      oofLog[i] = clipLogit(zl, model.odds_logit_clip);
+    }
   }
-  // Pass 2: nested per-fold Platt maps, each fit on the completed out-of-fold pool, so a fold's
-  // calibration reads only scores from outside it. This is the honest calibrated read.
-  const nested: number[] = new Array(protocols.length).fill(0.5);
-  const folds: OddsFold[] = [];
-  for (const { fold, train, test } of foldsOf) {
-    if (train.length === 0 || test.length === 0) continue;
-    const { a, b } = fitPlatt(train.map((i) => oof[i]!), train.map((i) => labels[i]!));
-    const cal = test.map((i) => plattApply(a, b, oof[i]!));
-    test.forEach((i, j) => { nested[i] = cal[j]!; });
-    folds.push({
-      fold,
-      n: test.length,
-      positives: test.reduce((s, i) => s + labels[i]!, 0),
-      auc: round4(aucOf(cal, test.map((i) => labels[i]!))),
-      brier: round4(brierOf(cal, test.map((i) => labels[i]!))),
-    });
-  }
-  const platt = fitPlatt(oof, labels);
-  return { oof, nested, platt, folds };
+  const logisticAuc = round4(aucOf(oofLog, labels));
+  const blendAuc = round4(aucOf(oofBlend, labels));
+  const selector = blendAuc >= logisticAuc ? 'blend' : 'logistic';
+  // Pass 2: nested per-fold Platt maps per arm, each fit on that arm's completed out-of-fold pool.
+  const nestedOf = (oof: number[]): { nested: number[]; folds: OddsFold[] } => {
+    const nested = new Array(protocols.length).fill(0.5);
+    const folds: OddsFold[] = [];
+    for (const { fold, train, test } of foldsOf) {
+      if (train.length === 0 || test.length === 0) continue;
+      const { a, b } = fitPlatt(train.map((i) => oof[i]!), train.map((i) => labels[i]!));
+      const cal = test.map((i) => plattApply(a, b, oof[i]!));
+      test.forEach((i, j) => { nested[i] = cal[j]!; });
+      folds.push({
+        fold,
+        n: test.length,
+        positives: test.reduce((s, i) => s + labels[i]!, 0),
+        auc: round4(aucOf(cal, test.map((i) => labels[i]!))),
+        brier: round4(brierOf(cal, test.map((i) => labels[i]!))),
+      });
+    }
+    return { nested, folds };
+  };
+  const nestedLog = nestedOf(oofLog);
+  const nestedBlend = nestedOf(oofBlend);
+  const plattLog = fitPlatt(oofLog, labels);
+  const plattBlend = fitPlatt(oofBlend, labels);
+  return {
+    oofLog,
+    oofBlend,
+    nestedLog: nestedLog.nested,
+    nestedBlend: nestedBlend.nested,
+    plattLog,
+    plattBlend,
+    foldsLog: nestedLog.folds,
+    foldsBlend: nestedBlend.folds,
+    keptTerms,
+    selector,
+    logisticAuc,
+    blendAuc,
+    logisticBrier: round4(brierOf(oofLog.map((z) => plattApply(plattLog.a, plattLog.b, z)), labels)),
+    blendBrier: round4(brierOf(oofBlend.map((z) => plattApply(plattBlend.a, plattBlend.b, z)), labels)),
+  };
 }
 
 /**
- * The launch-odds model over the whole snapshot: an L2 logistic score standardized over all 758
- * protocols, mapped to a calibrated probability by the Platt map fit on the out-of-fold scores.
- * Built once, then queried per protocol so every row of the board gets its odds from the same fit.
+ * The launch-odds model over the whole snapshot: the radar-5 pipeline - the L2 logistic on the base
+ * terms plus the ones forward selection kept, the gradient-boosted stumps, and their fitted blend
+ * weight - fit on all protocols, mapped to a calibrated probability by the Platt map fit on the
+ * out-of-fold scores. Built once, then queried per protocol so every row of the board gets its odds
+ * from the same fit.
  */
 export class OddsModel {
   private asOf: string;
   private categories: string[];
   private catMedian: Map<string, number>;
+  private catChange: Map<string, number>;
   readonly spec: OddsModelSpec;
-  readonly cv: { nested: number[]; folds: OddsFold[]; auc: number; brier: number; baseRate: number };
+  readonly cv: {
+    nested: number[];
+    folds: OddsFold[];
+    auc: number;
+    brier: number;
+    baseRate: number;
+    selector: string;
+    logisticAuc: number;
+    blendAuc: number;
+    logisticBrier: number;
+    blendBrier: number;
+    keptTerms: string[][];
+  };
 
   constructor(protocols: SnapshotProtocol[], asOf: string, model: ModelConstants) {
     this.asOf = asOf;
     this.categories = topCategoryNames(protocols);
     const categories = this.categories;
     const catMedian = categoryMedianLogTvl(protocols);
+    const catChange = categoryMedianChange(protocols);
     this.catMedian = catMedian;
-    const feats = protocols.map((p) => oddsFeatures(p, asOf, categories, catMedian));
-    const scaler = fitScaler(feats);
+    this.catChange = catChange;
     const labels = protocols.map((p) => (isPreToken(p) ? 0 : 1));
-    const weights = fitLogistic(
-      feats.map((x) => x.map((v, j) => (v - scaler.mu[j]!) / scaler.sd[j]!)),
-      labels,
-      model.odds_lambda,
-      model.odds_iters,
-      model.odds_lr,
-    );
-    const cv = crossValidateOdds(protocols, asOf, categories, model, catMedian);
+    const cv = crossValidateOdds(protocols, asOf, categories, model, catMedian, catChange);
+    const useBlend = cv.selector === 'blend';
+
+    // The shipped spec refits the winner's pipeline on all protocols: the selection, the logistic
+    // arm, the GBM arm, and the blend weight on their train-standardized scores.
+    const feats = protocols.map((p) => oddsFeatures(p, asOf, categories, catMedian, catChange));
+    const all = [...protocols.keys()];
+    const { subset } = selectOddsTerms(protocols, asOf, categories, feats, labels, all, model.odds_select_eps);
+    const fit = fitLogisticCols(feats, labels, ODDS_BASE_COLS.concat(subset), model.odds_lambda);
+    const gbm = fitGbm(feats, labels, model);
+    const zL = feats.map((x) => logisticScore(fit, x));
+    const zG = feats.map((x) => gbmScoreRow(gbm, x));
+    const muL = mean(zL);
+    const sdL = sdOrOne(zL, muL);
+    const muG = mean(zG);
+    const sdG = sdOrOne(zG, muG);
+    const Z = all.map((i) => [(zL[i]! - muL) / sdL, (zG[i]! - muG) / sdG]);
+    const { wL, wG } = fitBlendWeights(Z, labels, model.odds_blend_ridge);
+
+    // The page mirrors the arithmetic off full-length arrays: the subset's scaler and weights
+    // expand into feature order, unused columns carrying a zero weight and unit scale.
+    const scalerMu = new Array<number>(feats[0]!.length).fill(0);
+    const scalerSd = new Array<number>(feats[0]!.length).fill(1);
+    const weights = new Array<number>(feats[0]!.length).fill(0);
+    fit.cols.forEach((j, k) => {
+      scalerMu[j] = fit.degen[k]! ? 0 : fit.mu[k]!;
+      scalerSd[j] = fit.degen[k]! ? 1 : fit.sd[k]!;
+      weights[j] = fit.degen[k]! ? 0 : fit.w[k]!;
+    });
+
+    const raw = useBlend ? cv.oofBlend : cv.oofLog;
+    const platt = useBlend ? cv.plattBlend : cv.plattLog;
+    const nested = useBlend ? cv.nestedBlend : cv.nestedLog;
+    const folds = useBlend ? cv.foldsBlend : cv.foldsLog;
     this.spec = {
       features: oddsFeatureNames(categories),
-      scaler_mu: scaler.mu,
-      scaler_sd: scaler.sd,
+      scaler_mu: scalerMu,
+      scaler_sd: scalerSd,
       weights,
-      platt_a: cv.platt.a,
-      platt_b: cv.platt.b,
+      gbm_stumps: gbm.stumps,
+      gbm_bin_edges: gbm.edges,
+      blend_log_mu: muL,
+      blend_log_sd: sdL,
+      blend_gbm_mu: muG,
+      blend_gbm_sd: sdG,
+      blend_weight: wL / (wL + wG),
+      platt_a: platt.a,
+      platt_b: platt.b,
       logit_clip: model.odds_logit_clip,
       cat_median_log_tvl: Object.fromEntries(catMedian),
+      cat_median_change_7d: Object.fromEntries(catChange),
     };
     this.cv = {
-      nested: cv.nested,
-      folds: cv.folds,
-      auc: round4(aucOf(cv.nested, labels)),
-      brier: round4(brierOf(cv.nested, labels)),
+      nested,
+      folds,
+      auc: round4(aucOf(raw, labels)),
+      brier: round4(brierOf(raw.map((z) => plattApply(platt.a, platt.b, z)), labels)),
       baseRate: round4(mean(labels)),
+      selector: cv.selector,
+      logisticAuc: cv.logisticAuc,
+      blendAuc: cv.blendAuc,
+      logisticBrier: cv.logisticBrier,
+      blendBrier: cv.blendBrier,
+      keptTerms: cv.keptTerms,
     };
   }
 
   /** One protocol's launch odds: the calibrated probability, its raw score, and where that came from. */
   factor(p: SnapshotProtocol): OddsFactor {
-    const x = oddsFeatures(p, this.asOf, this.categories, this.catMedian);
-    const xs = x.map((v, j) => (v - this.spec.scaler_mu[j]!) / this.spec.scaler_sd[j]!);
-    const z = clipLogit(rawScore(this.spec, xs), this.spec.logit_clip);
-    const contributions = this.spec.features
-      .map((feature, j) => ({ feature, contribution: xs[j]! * this.spec.weights[j]!, value: x[j]! }))
+    const x = oddsFeatures(p, this.asOf, this.categories, this.catMedian, this.catChange);
+    const spec = this.spec;
+    const zL = spec.features.reduce((s, _f, j) => s + spec.weights[j]! * ((x[j]! - spec.scaler_mu[j]!) / spec.scaler_sd[j]!), 0);
+    const zG = gbmScore(
+      spec.gbm_stumps,
+      ODDS_GBM_COLS.map((j, k) => gbmBinOf(x[j]!, spec.gbm_bin_edges[k]!)),
+    );
+    const zl = (zL - spec.blend_log_mu) / spec.blend_log_sd;
+    const zg = (zG - spec.blend_gbm_mu) / spec.blend_gbm_sd;
+    const z = clipLogit(spec.blend_weight * zl + (1 - spec.blend_weight) * zg, spec.logit_clip);
+    const contributions = spec.features
+      .map((feature, j) => ({ feature, contribution: ((x[j]! - spec.scaler_mu[j]!) / spec.scaler_sd[j]!) * spec.weights[j]!, value: x[j]! }))
       .sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution))
       .map((c) => ({ feature: c.feature, contribution: round4(c.contribution), value: round4(c.value) }));
-    return { odds: plattApply(this.spec.platt_a, this.spec.platt_b, z), scoreZ: round4(z), contributions };
+    return { odds: plattApply(spec.platt_a, spec.platt_b, z), scoreZ: round4(z), contributions };
   }
 }
 
@@ -1313,6 +1865,12 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     odds_brier_folds: radarOdds.cv.folds.map((f) => f.brier),
     odds_base_rate: radarOdds.cv.baseRate,
     odds_cal_mean: round4(mean(radarOdds.cv.nested)),
+    odds_selector: radarOdds.cv.selector,
+    odds_logistic_auc: radarOdds.cv.logisticAuc,
+    odds_blend_auc: radarOdds.cv.blendAuc,
+    odds_logistic_brier: radarOdds.cv.logisticBrier,
+    odds_blend_brier: radarOdds.cv.blendBrier,
+    odds_kept_terms: radarOdds.cv.keptTerms.flat(),
     protocols_seen: snapshot.protocols.length,
     watchlist_count: snapshot.watchlist.length,
     early_pre_token: early_size,
@@ -1332,6 +1890,14 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     stats,
     curve: { slope: curve.slope, intercept: curve.intercept },
     odds_model: radarOdds.spec,
+    odds_cv: {
+      selector: radarOdds.cv.selector,
+      logistic_auc: radarOdds.cv.logisticAuc,
+      blend_auc: radarOdds.cv.blendAuc,
+      logistic_brier: radarOdds.cv.logisticBrier,
+      blend_brier: radarOdds.cv.blendBrier,
+      kept_terms: radarOdds.cv.keptTerms,
+    },
     rows: board.map(radarRow),
     live: liveRows(snapshot),
   };

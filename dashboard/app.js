@@ -49,6 +49,7 @@ var CHAINS = ['Ethereum', 'Arbitrum', 'Binance', 'Base', 'Solana', 'Avalanche', 
 var RE_VER = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 var RE_WRAP = /\b(wrapped|staked|staking)\b/i;
 var RE_BR = /\{[^}]*\}/;
+var RE_NON_EVM = /^(solana|bitcoin|bitcoin-cash|bitcoin-cash-sv|dogecoin|litecoin|cardano|stellar|xrp|ripple|tron|ton|near|aptos|sui|algorand|cosmos|osmosis|tezos|vechain|flow|icp|internet-computer|hedera|hbar|kadena|stacks|waves|neo|elf|zilliqa|elrond|multiversx|iota|dash|decred|kava|thorchain|dydx(?:-chain)?|injective|oasis|emerald|sapphire|lisk|stratis|bittensor|casper|klaytn|eos|telos|wax|ziliqa)/i;
 function featOf(r) {
  var spec = DATA.odds_model;
  var cats = spec.features.filter(function (f) { return f.indexOf('cat:') === 0; }).map(function (f) { return f.slice(4); });
@@ -56,6 +57,10 @@ function featOf(r) {
  var age = (r.age_days === null || r.age_days === undefined) ? null : r.age_days;
  var ch = (typeof r.change_7d === 'number' && isFinite(r.change_7d)) ? r.change_7d : 0;
  var med = spec.cat_median_log_tvl ? (spec.cat_median_log_tvl[r.category || 'Other'] || 0) : 0;
+ var medC = spec.cat_median_change_7d ? (spec.cat_median_change_7d[r.category || 'Other'] || 0) : 0;
+ var ageK = (age === null ? 730 : age) / 1000;
+ var residC = ch - medC;
+ var major = chains.filter(function (c) { return CHAINS.indexOf(c) >= 0; }).length;
  return [
  Math.log10(Math.max(r.tvl_usd, 1)) / 10,
  (Math.log10(Math.max(r.tvl_usd, 1)) - med) / 10,
@@ -63,14 +68,33 @@ function featOf(r) {
  (age === null ? 730 : age) / 5000,
  age === null ? 1 : 0,
  Math.min(chains.length, 8) / 8,
- chains.filter(function (c) { return CHAINS.indexOf(c) >= 0; }).length / 8,
+ major / 8,
  chains.length === 1 && chains[0] === 'Ethereum' ? 1 : 0,
  RE_VER.test(r.name) ? 1 : 0,
  RE_WRAP.test(r.name) ? 1 : 0,
  RE_BR.test(r.name) ? 1 : 0,
- /\d/.test(r.name) ? 1 : 0
+ /\d/.test(r.name) ? 1 : 0,
+ (Math.pow(Math.log10(Math.max(r.tvl_usd, 1)), 2) - 100) / 100,
+ residC / 100,
+ Math.abs(residC) / 100,
+ residC > 0 ? 1 : 0,
+ ageK * (Math.min(100, Math.abs(ch)) / 100),
+ (age === null ? 730 : age) < 548 && ch > medC ? 1 : 0,
+ (Math.log10(Math.max(r.tvl_usd, 1)) * ageK - 36.5) / 50,
+ (Math.min(chains.length, 8) * Math.log10(Math.max(age === null ? 730 : age, 1)) - 150) / 100,
+ 1 / (1 + (age === null ? 730 : age) / 545) - 0.5,
+ (age === null ? 730 : age) < 548 ? 1 : 0,
+ (Math.pow(Math.log10(Math.max(r.tvl_usd, 1)), 2) * ageK - 365) / 500,
+ (((Math.log10(Math.max(r.tvl_usd, 1)) - med) * (age === null ? 730 : age)) / 1000) / 10,
+ chains.length >= 1 && major === 0 ? 1 : 0,
+ chains.length > 0 && RE_NON_EVM.test(chains[0]) ? 1 : 0
  ].concat(cats.map(function (c) { return (r.category || 'Other') === c ? 1 : 0; }))
  .concat(CHAINS.map(function (c) { return chains.indexOf(c) >= 0 ? 1 : 0; }));
+}
+function gbmBinOf(v, edges) {
+ var b = 0;
+ while (b < edges.length && v > edges[b]) b++;
+ return b;
 }
 function termsOf(r) {
  var spec = DATA.odds_model;
@@ -81,7 +105,19 @@ function termsOf(r) {
  var z = 0;
  for (var j = 0; j < x.length; j++) z += spec.weights[j] * ((x[j] - spec.scaler_mu[j]) / spec.scaler_sd[j]);
  var clip = spec.logit_clip || 6;
+ if (spec.gbm_stumps && spec.gbm_stumps.length && spec.gbm_bin_edges) {
+ var zgRaw = 0;
+ for (var s = 0; s < spec.gbm_stumps.length; s++) {
+ var st = spec.gbm_stumps[s];
+ zgRaw += gbmBinOf(x[st.f], spec.gbm_bin_edges[st.f]) <= st.bin ? st.vL : st.vR;
+ }
+ var bw = spec.blend_weight === undefined ? 0.5 : spec.blend_weight;
+ var zl = (z - (spec.blend_log_mu || 0)) / (spec.blend_log_sd || 1);
+ var zg = (zgRaw - spec.blend_gbm_mu) / spec.blend_gbm_sd;
+ z = Math.max(-clip, Math.min(clip, bw * zl + (1 - bw) * zg));
+ } else {
  z = Math.max(-clip, Math.min(clip, z));
+ }
  var odds = expit(spec.platt_a * z + spec.platt_b);
  return { odds: odds, scoreZ: z, contributions: r.odds_contributions || [] };
 }
@@ -244,7 +280,22 @@ function ablVal(row, group, alone) {
  z += spec.weights[j] * ((x[j] - spec.scaler_mu[j]) / spec.scaler_sd[j]);
  }
  var clip = spec.logit_clip || 6;
+ if (spec.gbm_stumps && spec.gbm_stumps.length && spec.gbm_bin_edges) {
+ var gbmIdx = ABL[group].map(function (n) { return names.indexOf(n); }).filter(function (i) { return i >= 0; });
+ var zgRaw = 0;
+ for (var s = 0; s < spec.gbm_stumps.length; s++) {
+ var st = spec.gbm_stumps[s];
+ var stIn = gbmIdx.indexOf(st.f) >= 0;
+ if (alone ? !stIn : stIn) continue;
+ zgRaw += gbmBinOf(x[st.f], spec.gbm_bin_edges[st.f]) <= st.bin ? st.vL : st.vR;
+ }
+ var bw = spec.blend_weight === undefined ? 0.5 : spec.blend_weight;
+ var zl = (z - (spec.blend_log_mu || 0)) / (spec.blend_log_sd || 1);
+ var zg = (zgRaw - spec.blend_gbm_mu) / spec.blend_gbm_sd;
+ z = Math.max(-clip, Math.min(clip, bw * zl + (1 - bw) * zg));
+ } else {
  z = Math.max(-clip, Math.min(clip, z));
+ }
  return Math.max(1, Math.round(curveV(row.tvl_usd) * expit(spec.platt_a * z + spec.platt_b)));
 }
 var SENS = null;
@@ -401,7 +452,7 @@ function evStrip() {
   el('p', { class: 'model-line' },
   'Pre-token protocols ranked by implied value. ',
   el('span', { class: 'formula', text: 'implied = round( tvl \u00d7 exp(' + S.intercept + ' + ' + S.slope + ' \u00b7 ln tvl) \u00d7 odds )' }),
-  ' \u2014 Huber size curve \u00d7 Platt-calibrated logistic launch odds.'
+  ' \u2014 Huber size curve \u00d7 Platt-calibrated launch odds, the logistic blended with boosted stumps.'
   )
  ),
  el('div', { class: 'evStrip-stats' },
@@ -658,7 +709,7 @@ function whyTxt(r, terms, fv) {
  return c.feature + ' ' + (c.contribution >= 0 ? '+' : '\u2212') + Math.abs(c.contribution).toFixed(2);
  }).join(', ');
  if (top) bits.push('launch odds ' + Math.round(r.odds * 100) + '%, driven by ' + top);
- if (typeof terms.scoreZ === 'number' && terms.scoreZ !== 0) bits.push('logistic score ' + terms.scoreZ.toFixed(2) + ' reads through the Platt calibration');
+ if (typeof terms.scoreZ === 'number' && terms.scoreZ !== 0) bits.push('model score ' + terms.scoreZ.toFixed(2) + ' reads through the Platt calibration');
  if (r.age_days === null || r.age_days === undefined) bits.push('age unknown, the missing-age term speaks for it');
  if (typeof r.change_7d === 'number' && r.change_7d !== 0) bits.push('TVL ' + fmtPct(r.change_7d) + ' in 7d feeds the momentum term');
  bits.push('implied ' + fmtUsd(r.implied_value_usd) + ' \u2192 rank #' + r.rank);
@@ -670,7 +721,7 @@ function openD(slug) {
  state.selected = slug;
  wHash();
  var spec = DATA.odds_model;
- var featN = spec ? spec.features.length : 35;
+ var featN = spec ? spec.features.length : 50;
  var terms = termsOf(r);
  var fv = fvOf(r);
  var steps = planSteps(r);
@@ -690,12 +741,12 @@ function openD(slug) {
  el('div', { class: 'terms' },
   el('div', null, el('span', { text: 'Size-curve predicted mcap' }), el('b', { text: fmtUsd(r.size_curve_value) })),
   el('div', null, el('span', { text: 'Size-curve value per TVL $' }), el('b', { text: fmtX(r.size_curve_value / r.tvl_usd) })),
-  el('div', null, el('span', { text: 'Logistic score (' + featN + ' standardized features)' }), el('b', { text: typeof terms.scoreZ === 'number' ? terms.scoreZ.toFixed(3) : 'n/a' })),
+  el('div', null, el('span', { text: 'Blended score (' + featN + ' standardized features)' }), el('b', { text: typeof terms.scoreZ === 'number' ? terms.scoreZ.toFixed(3) : 'n/a' })),
   el('div', null, el('span', { text: 'Platt-calibrated launch odds' }), el('b', { class: 'hl', text: Math.round(r.odds * 100) + '%' })),
   el('div', null, el('span', { text: 'Implied value = mcap \u00d7 odds' }), el('b', { class: 'hl', text: fmtUsd(r.implied_value_usd) })),
   el('div', null, el('span', { text: 'EV per TVL dollar' }), el('b', { text: fmtX(evTvl(r)) }))
  ),
- el('span', { class: 'term-help', text: 'Odds come from a 36-feature L2 logistic regression over snapshot features (size, size vs the category\u2019s median, momentum, age, chains, name shape, category), Platt-calibrated so the board\u2019s mean odds match the snapshot\u2019s token rate. The page recomputes odds as ' + (terms.odds * 100).toFixed(1) + '% and implied as ' + fmtUsd(r._implied_calc) + ', matching the board: ' + (Math.abs(terms.odds - r.odds) < 1e-4 && r._implied_calc === r.implied_value_usd ? 'yes.' : 'no \u2014 the data may be stale.') })
+ el('span', { class: 'term-help', text: 'Odds come from a 50-feature L2 logistic regression over snapshot features (size, size vs the category\u2019s median, momentum and its age interactions, age shape, chains, name shape, category) blended with a small gradient-boosted stump ensemble, Platt-calibrated so the board\u2019s mean odds match the snapshot\u2019s token rate. The page recomputes odds as ' + (terms.odds * 100).toFixed(1) + '% and implied as ' + fmtUsd(r._implied_calc) + ', matching the board: ' + (Math.abs(terms.odds - r.odds) < 1e-4 && r._implied_calc === r.implied_value_usd ? 'yes.' : 'no \u2014 the data may be stale.') })
  ));
  var contribs = terms.contributions || [];
  var totalAbs = contribs.reduce(function (a, c) { return a + Math.abs(c.contribution); }, 0) || 1;
@@ -720,7 +771,7 @@ function openD(slug) {
   factorCol('Pushing the odds up', pos, 'pos'),
   factorCol('Pushing the odds down', neg, 'neg')
  ),
- el('span', { class: 'term-help', text: 'Feature contributions to the logistic score in logit points, each with its share of the ' + totalAbs.toFixed(2) + ' total absolute logit. Bars compare within a column.' })
+ el('span', { class: 'term-help', text: 'Feature contributions to the logistic arm\u2019s score in logit points, each with its share of the ' + totalAbs.toFixed(2) + ' total absolute logit. Bars compare within a column.' })
  ));
  dialog.appendChild(el('section', { class: 'detail-section' },
  el('h3', { text: 'Rank confidence' }),
