@@ -389,7 +389,7 @@ function evStrip() {
    } else {
     kids.push(el('p', { class: 'evHead' }, 'Size curve: walk-forward miss x' + p.wf));
    }
-   kids.push(el('p', { class: 'evSub' }, 'TVL, growth and age stay in the odds model (' + p.sig + '/' + p.n + ' CV folds keep an age/growth/TVL term); in the size curve re-adding them worsens the walk-forward miss (' + p.rej.join(', ') + ' vs x' + p.wf + ')' + (p.catBad ? ' and the category term fails leave-one-out' : '')));
+   kids.push(el('p', { class: 'evSub' }, 'TVL, growth and age stay in the odds model (' + p.sig + '/' + p.n + ' CV folds keep an age/growth/TVL term); in the size curve, re-adding them worsens the walk-forward miss (' + p.rej.join(', ') + ' vs x' + p.wf + ')' + (p.catBad ? ' and the category term fails leave-one-out' : '')));
    kids.push(el('p', { class: 'evSub' }, 'Walk-forward keeps only terms that generalize (' + p.keepTxt + ') \u00b7 Odds: AUC ' + p.auc + ' / Brier ' + p.brier + ', ' + p.blend));
    kids.push(el('p', { class: 'evSub' }, 'Every ranked row prices net-of-fees dollars per hour: the NET/HOUR column and its verdict sit on the board.'));
    return kids;
