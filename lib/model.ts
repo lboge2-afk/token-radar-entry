@@ -77,6 +77,16 @@ export interface ModelConstants {
   farm_engagement_multiple: number;
   farm_setup_minutes: number;
   farm_weekly_minutes: number;
+  /** The size-curve validation: miss cap in decades, the keep bar, and the category support floor. */
+  curve_log10_cap: number;
+  curve_keep_eps: number;
+  curve_cat_min_support: number;
+  /** Farm economics v2: the fixed plan, its TVL share cap, the capital's APR, and the per-hour bands. */
+  econ_plan_usd: number;
+  econ_tvl_share_cap: number;
+  econ_apr: number;
+  econ_now_per_hour: number;
+  econ_thin_per_hour: number;
 }
 
 export const MODEL: ModelConstants = {
@@ -96,6 +106,14 @@ export const MODEL: ModelConstants = {
   farm_engagement_multiple: 8,
   farm_setup_minutes: 30,
   farm_weekly_minutes: 40,
+  curve_log10_cap: 1,
+  curve_keep_eps: 0.005,
+  curve_cat_min_support: 3,
+  econ_plan_usd: 250,
+  econ_tvl_share_cap: 0.0005,
+  econ_apr: 0.05,
+  econ_now_per_hour: 2,
+  econ_thin_per_hour: 0.25,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
@@ -138,6 +156,39 @@ export const FARM_SKIP_BELOW = 1;
 /** A position below this share of the pool's TVL is dust: it cannot move the airdrop's needle. */
 export const FARM_DUST_SHARE = 0.001;
 
+/**
+ * Farm economics v2, net dollars per hour: the fixed plan at its capital-at-risk, every cost the
+ * plan pays (dilution, gas, the capital's opportunity cost), the payout at the board's expected
+ * value, and the hours the plan takes. `verdict_econ` reads `net_per_hour` alone, so a row can
+ * farm on EV and still be too thin to pay for its own hours.
+ */
+export interface FarmEcon {
+  /** The fixed plan size, after the 0.05%-of-TVL cap: a tiny pool shrinks the plan. */
+  capital_at_risk: number;
+  /** The plan as first sized, before the cap, so a shrunk plan is visible as one. */
+  plan_usd: number;
+  /** True when the TVL cap bit: the plan below $250 because the pool is tiny. */
+  plan_capped: boolean;
+  /** Our capital's share of pool TVL at launch, in percent. */
+  tvl_share_pct: number;
+  /** Payout: the engagement multiple x implied value over TVL, on the capped capital. */
+  expected_payout: number;
+  /** Expected value dilution from our own share of the pool at launch (share x implied pool). */
+  dilution_cost: number;
+  /** Gas: per-tx on the row's cheapest chain x the qualifying transactions over the hold window. */
+  gas_cost: number;
+  /** The capital's opportunity cost at 5% APR over the hold window. */
+  opportunity_cost: number;
+  /** Expected payout minus every cost above; can be negative. */
+  net_usd: number;
+  /** Setup plus the weekly actions over the whole hold window. */
+  total_hours: number;
+  /** The net dollars above divided by the total hours. */
+  net_per_hour: number;
+  /** farm_now at $2/h and up, thin at $0.25-$2/h, skip below $0.25/h. */
+  verdict_econ: 'farm_now' | 'thin' | 'skip';
+}
+
 /** One row of board.json: the ranked board's row. */
 export interface BoardRow {
   rank: number;
@@ -171,6 +222,8 @@ export interface BoardRow {
   };
   farm_steps: string[];
   farm_verdict: FarmVerdict;
+  /** Farm economics v2: net dollars per hour after every cost, with capital-at-risk. */
+  farm_econ: FarmEcon;
 }
 
 /** The dashboard's compact view of one row, with farm plans generated in the page. */
@@ -195,6 +248,7 @@ export interface RadarRow {
   rank_stability: string;
   name_excluded: boolean;
   farm_verdict: FarmVerdict;
+  farm_econ: FarmEcon;
 }
 
 /** A live-token protocol: it already trades, so the board shows the market's own value, not a model's. */
@@ -247,6 +301,49 @@ export interface OddsFold {
   brier: number;
 }
 
+/**
+ * One row of the curve's term table: the median miss before the term, the median miss with it, on
+ * both tests. `d_loo` and `d_walkforward` are differences in decades of improvement (positive helps); a term needs
+ * a gain of curve_keep_eps on BOTH tests to ship.
+ */
+export interface CurveTermRow {
+  term: string;
+  added_params: number;
+  loo_miss_x: number;
+  loo_with_x: number;
+  d_loo: number;
+  walkforward_miss_x: number;
+  walkforward_with_x: number;
+  d_walkforward: number;
+  kept: boolean;
+  note: string;
+}
+
+/**
+ * The size curve's honest test, term by term: leave-one-out and walk-forward median misses (capped
+ * log10, so a blow-up reads as the cap, not as infinity) over the live-token protocols. `adopted`
+ * lists what survived both tests; the shipped `curve` stays the base curve when nothing does, and
+ * the table says so. The base row's `walkforward_miss_x` doubles as the model's median
+ * out-of-fold miss, reported like the top rivals'.
+ */
+export interface CurveValidation {
+  protocol_count: number;
+  log10_cap: number;
+  keep_eps: number;
+  terms: CurveTermRow[];
+  adopted: string[];
+  /** The final stack's median out-of-fold miss (the base curve's when nothing was adopted). */
+  median_oof_miss_x: number;
+}
+
+/** A fitted curve stack: the base coefficients plus the adopted terms' fitted parameters. */
+interface CurveSpec {
+  keys: string[];
+  beta: number[];
+  ctx: { cats: string[] };
+  predict: (p: SnapshotProtocol) => number;
+}
+
 /** The fit's own summary, attached to the radar object and shown in the dashboard. */
 export interface FitStats {
   slope: number;
@@ -270,6 +367,12 @@ export interface FitStats {
   odds_blend_brier: number;
   /** The terms forward selection kept, flattened across folds, newest first. */
   odds_kept_terms: string[];
+  /** The size curve's median out-of-fold miss (walk-forward, capped log10), as a multiple. */
+  curve_oof_miss_x: number;
+  /** The size curve's leave-one-out median miss, as a multiple. */
+  curve_loo_miss_x: number;
+  /** The curve terms both tests kept; empty means the base curve stands alone. */
+  curve_kept_terms: string[];
   protocols_seen: number;
   watchlist_count: number;
   early_pre_token: number;
@@ -301,6 +404,8 @@ export interface RadarData {
     blend_brier: number;
     kept_terms: string[][];
   };
+  /** The size curve's term-by-term validation: LOO and walk-forward misses, keeps and rejects. */
+  curve_validation: CurveValidation;
   rows: RadarRow[];
   live: LiveRow[];
 }
@@ -381,6 +486,258 @@ function spearman(xs: number[], ys: number[]): number {
   }
   const den = Math.sqrt(dx * dy);
   return den === 0 ? 0 : num / den;
+}
+
+// ---------------------------------------------------------------- curve validation
+//
+// The odds half is held out and the curve was not, so the curve gets the same honesty: every
+// candidate extension is tested with a leave-one-out median miss AND a walk-forward median miss
+// over the live-token protocols, and ships only when it improves both by curve_keep_eps.
+
+/** One candidate curve term: its name, its design columns, and its parameter count. */
+interface CurveTerm {
+  name: string;
+  cols: (p: SnapshotProtocol, ctx: { cats: string[] }) => number[];
+  params: number;
+}
+
+/** Categories with at least `minSupport` members in a fit pool, sorted: the offset term's levels. */
+function curveCategories(pool: SnapshotProtocol[], minSupport: number): string[] {
+  const counts = new Map<string, number>();
+  for (const p of pool) {
+    const c = p.category ?? 'Other';
+    counts.set(c, (counts.get(c) ?? 0) + 1);
+  }
+  return [...counts.entries()].filter(([, n]) => n >= minSupport).map(([c]) => c).sort();
+}
+
+/** FNV-1a over the slug, to 0..1: the placebo term, a per-protocol number that means nothing. */
+function hash01(slug: string): number {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < slug.length; i++) {
+    h ^= slug.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0) / 4294967296;
+}
+
+/** A protocol's age in days from its listed_at, or null when the snapshot does not date it. */
+function ageFromListed(p: SnapshotProtocol): number | null {
+  if (p.listed_at === null) return null;
+  const b = Date.parse(`${p.listed_at}T00:00:00Z`);
+  return Number.isFinite(b) ? Math.max(0, Math.floor((NOW_MS - b) / DAY_MS)) : null;
+}
+
+/** The validation's reference date: set once per build from the snapshot's as_of. */
+let NOW_MS = 0;
+
+/** The candidate terms in test order: category offset, age, 7d growth, chain count, placebo. */
+function curveTerms(): CurveTerm[] {
+  return [
+    {
+      name: 'category_offset',
+      params: -1, // one per level, filled from the fit pool
+      cols: (p, ctx) => ctx.cats.map((c) => ((p.category ?? 'Other') === c ? 1 : 0)),
+    },
+    {
+      name: 'age',
+      params: 2,
+      cols: (p) => {
+        const a = ageFromListed(p);
+        return [a === null ? 0 : Math.log1p(a) / 10, a === null ? 1 : 0];
+      },
+    },
+    {
+      name: 'growth_7d',
+      params: 1,
+      cols: (p) => [p.change_7d === null ? 0 : Math.max(-50, Math.min(100, p.change_7d)) / 100],
+    },
+    {
+      name: 'chain_count',
+      params: 1,
+      cols: (p) => [Math.log1p(Math.min(p.chains.length, 30)) / Math.log(31)],
+    },
+    {
+      name: 'placebo_slug',
+      params: 1,
+      cols: (p) => [hash01(p.slug)],
+    },
+  ];
+}
+
+/** Huber IRLS on a design matrix (intercept prepended here): the base fit's robust core, generalized. */
+function huberFitMatrix(xs: number[][], ys: number[], delta: number): number[] | null {
+  const n = xs.length;
+  const d = xs[0]!.length + 1;
+  const X = xs.map((r) => [1, ...r]);
+  const solveW = (w: number[]): number[] | null => {
+    const H: number[][] = Array.from({ length: d }, () => new Array<number>(d).fill(0));
+    const g = new Array<number>(d).fill(0);
+    for (let i = 0; i < n; i++) {
+      for (let j = 0; j < d; j++) {
+        g[j]! += w[i]! * X[i]![j]! * ys[i]!;
+        for (let k = j; k < d; k++) H[j]![k]! += w[i]! * X[i]![j]! * X[i]![k]!;
+      }
+    }
+    for (let j = 0; j < d; j++) for (let k = 0; k < j; k++) H[j]![k] = H[k]![j]!;
+    return solveLinear(H, g);
+  };
+  let beta = solveW(new Array<number>(n).fill(1));
+  if (beta === null) return null;
+  for (let iter = 0; iter < 50; iter++) {
+    const residuals = ys.map((y, i) => {
+      let z = 0;
+      for (let j = 0; j < d; j++) z += beta![j]! * X[i]![j]!;
+      return y - z;
+    });
+    const scale = Math.max(1e-9, 1.4826 * medianAbsDeviation(residuals));
+    const w = residuals.map((r) => huberWeight(r / scale, delta));
+    const next = solveW(w);
+    if (next === null) break;
+    const moved = Math.max(...next.map((v, j) => Math.abs(v - beta![j]!)));
+    beta = next;
+    if (moved < 1e-10) break;
+  }
+  return beta;
+}
+
+/** Fit the curve stack (base log-tvl plus `keys`' columns) on a pool; null when it cannot identify. */
+function fitCurveStack(pool: SnapshotProtocol[], keys: string[], termMap: Map<string, CurveTerm>, model: ModelConstants): CurveSpec | null {
+  const pts = pool.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  if (pts.length < 10) return null;
+  const ratios = pts.map((p) => ln(p.mcap_usd! / p.tvl_usd));
+  const wLo = percentile(ratios, model.winsor_pct);
+  const wHi = percentile(ratios, 100 - model.winsor_pct);
+  const ctx = { cats: curveCategories(pts, model.curve_cat_min_support) };
+  const cols = keys.map((k) => termMap.get(k)!);
+  const xs = pts.map((p) => {
+    const x = [ln(p.tvl_usd)];
+    for (const t of cols) x.push(...t.cols(p, ctx));
+    return x;
+  });
+  const ys = pts.map((p) => Math.min(wHi, Math.max(wLo, ln(p.mcap_usd! / p.tvl_usd))));
+  const beta = huberFitMatrix(xs, ys, model.huber_delta);
+  if (beta === null) return null;
+  return { keys, beta, ctx, predict: (p) => stackPredict(beta, p, cols, ctx) };
+}
+
+/** The stack's fitted log(mcap/tvl) for one protocol: base line plus the adopted terms' columns. */
+function stackPredict(beta: number[], p: SnapshotProtocol, cols: CurveTerm[], ctx: { cats: string[] }): number {
+  let z = beta[0]! + beta[1]! * ln(p.tvl_usd);
+  let at = 2;
+  for (const t of cols) {
+    for (const v of t.cols(p, ctx)) z += beta[at]! * v;
+    at += t.params < 0 ? ctx.cats.length : t.params;
+  }
+  return z;
+}
+
+/** Walk-forward cuts: refit on the oldest share, test on everything newer. */
+const CURVE_WF_CUTS = [0.5, 0.65, 0.8];
+
+/** One leave-one-out miss of the curve: capped |predicted - actual| in log10 mcap. */
+function missX(spec: CurveSpec, p: SnapshotProtocol, cap: number): number {
+  const pred = (spec.predict(p) + Math.log(p.tvl_usd)) / Math.LN10;
+  const actual = Math.log10(p.mcap_usd!);
+  return Math.min(cap, Math.abs(pred - actual));
+}
+
+/** The median capped miss over a protocol pool. */
+function medianMiss(spec: CurveSpec, pool: SnapshotProtocol[], cap: number): number {
+  if (pool.length === 0) return cap;
+  const misses = pool.map((p) => missX(spec, p, cap));
+  return percentile(misses, 50);
+}
+
+/** The walk-forward miss: refit on the oldest 50/65/80%, predict every newer protocol, median. */
+function walkForwardMiss(pool: SnapshotProtocol[], keys: string[], termMap: Map<string, CurveTerm>, model: ModelConstants): number | null {
+  const dated = pool.filter((p) => p.listed_at !== null).sort(
+    (a, b) => (a.listed_at! < b.listed_at! ? -1 : a.listed_at! > b.listed_at! ? 1 : a.slug < b.slug ? -1 : 1),
+  );
+  if (dated.length < 20) return null;
+  const meds: number[] = [];
+  for (const cut of CURVE_WF_CUTS) {
+    const nTrain = Math.max(10, Math.floor(cut * dated.length));
+    const test = dated.slice(nTrain);
+    if (test.length === 0) continue;
+    const spec = fitCurveStack(dated.slice(0, nTrain), keys, termMap, model);
+    if (spec === null) continue;
+    meds.push(medianMiss(spec, test, model.curve_log10_cap));
+  }
+  return meds.length > 0 ? percentile(meds, 50) : null;
+}
+
+/** The leave-one-out miss: refit without one protocol, predict it, median over all of them. */
+function looMiss(live: SnapshotProtocol[], keys: string[], termMap: Map<string, CurveTerm>, model: ModelConstants): number | null {
+  if (live.length < 11) return null;
+  const misses: number[] = [];
+  for (let i = 0; i < live.length; i++) {
+    const rest = live.filter((_, j) => j !== i);
+    const spec = fitCurveStack(rest, keys, termMap, model);
+    if (spec === null) continue;
+    misses.push(missX(spec, live[i]!, model.curve_log10_cap));
+  }
+  return misses.length > 0 ? percentile(misses, 50) : null;
+}
+
+/**
+ * The curve's term-by-term validation over the live-token protocols. Each term is added to the
+ * running stack and refit for every test; it ships only when the median miss improves by
+ * curve_keep_eps on BOTH the leave-one-out and the walk-forward test. The shipped base curve is
+ * never touched here: this table is the evidence, and `adopted` says what (if anything) it earned.
+ */
+function validateCurve(protocols: SnapshotProtocol[], model: ModelConstants): CurveValidation {
+  const live = protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const termMap = new Map(curveTerms().map((t) => [t.name, t]));
+  const cap = model.curve_log10_cap;
+
+  const baseLoo = looMiss(live, [], termMap, model);
+  const baseWf = walkForwardMiss(live, [], termMap, model);
+  const terms: CurveTermRow[] = [];
+  const adopted: string[] = [];
+  let keys: string[] = [];
+  let curLoo = baseLoo;
+  let curWf = baseWf;
+  for (const t of termMap.values()) {
+    const withKeys = keys.concat([t.name]);
+    const loo = looMiss(live, withKeys, termMap, model);
+    const wf = walkForwardMiss(live, withKeys, termMap, model);
+    const dLoo = curLoo - loo;
+    const dWf = curWf - wf;
+    const params = t.params < 0 ? curveCategories(live, model.curve_cat_min_support).length : t.params;
+    const keep = dLoo >= model.curve_keep_eps && dWf >= model.curve_keep_eps;
+    let note: string;
+    if (keep) note = `kept: better on both tests (LOO ${dLoo.toFixed(3)}, walk-forward ${dWf.toFixed(3)} decades)`;
+    else if (dLoo >= model.curve_keep_eps) note = 'rejected: walk-forward does not improve';
+    else if (dWf >= model.curve_keep_eps) note = 'rejected: leave-one-out does not improve';
+    else note = 'rejected: neither test improves';
+    terms.push({
+      term: t.name,
+      added_params: params,
+      loo_miss_x: round2(10 ** (curLoo ?? cap)),
+      loo_with_x: round2(10 ** (loo ?? cap)),
+      d_loo: round4(dLoo),
+      walkforward_miss_x: round2(10 ** (curWf ?? cap)),
+      walkforward_with_x: round2(10 ** (wf ?? cap)),
+      d_walkforward: round4(dWf),
+      kept: keep,
+      note,
+    });
+    if (keep) {
+      keys = withKeys;
+      curLoo = loo;
+      curWf = wf;
+      adopted.push(t.name);
+    }
+  }
+  return {
+    protocol_count: live.length,
+    log10_cap: cap,
+    keep_eps: model.curve_keep_eps,
+    terms,
+    adopted,
+    median_oof_miss_x: round2(10 ** (curWf ?? cap)),
+  };
 }
 
 /** The fitted size curve and its 90% log-band half-width. */
@@ -1569,6 +1926,7 @@ function buildBoardCore(snapshot: Snapshot, model: ModelConstants): { board: Boa
     },
     farm_steps: farmSteps(s.p, s.age).map(stepText),
     farm_verdict: farmVerdict(s.p, s.age, s.expected, model),
+    farm_econ: farmEcon(s.p, s.age, s.expected, model),
   }));
   return { board, curve, odds };
 }
@@ -1665,6 +2023,60 @@ export function farmVerdict(p: SnapshotProtocol, age: number | null, impliedValu
     hours_per_week: hoursPerWeek,
     ev_per_dollar: ev,
   };
+}
+
+/**
+ * Farm economics v2, one protocol's net dollars per hour. The plan is a fixed $250, capped at a
+ * 0.05% share of the pool's TVL (a tiny pool shrinks the plan, and the row says so). The payout is
+ * the board's expected value per dollar on the capped capital; the costs are the capital's own
+ * dilution of the airdrop (its TVL share x the implied pool), gas at the row's cheapest chain's
+ * rate across the qualifying transactions, and the capital's opportunity cost at 5% APR over the
+ * hold window. `verdict_econ` reads net per hour alone: farm_now at $2/h and up, thin at
+ * $0.25-$2/h, skip below $0.25/h. Deterministic; nothing here reads a clock or a PRNG.
+ */
+export function farmEcon(p: SnapshotProtocol, age: number | null, impliedValue: number, model: ModelConstants): FarmEcon {
+  const tvl = Math.max(p.tvl_usd, 1);
+  const planUsd = model.econ_plan_usd;
+  const capUsd = tvl * model.econ_tvl_share_cap;
+  const capital = Math.min(planUsd, capUsd);
+  const capped = capital < planUsd - 1e-9;
+  const share = capital / tvl;
+  const ev = (model.farm_engagement_multiple * impliedValue) / tvl;
+  const expectedPayout = capital * ev;
+  // Dilution: our capital lands in the pool, so our share of the airdrop's value pool is
+  // our capital over the implied pool we join - the value our own arrival spreads thin.
+  const impliedPool = impliedValue > 0 ? tvl + impliedValue : 0;
+  const dilution = impliedPool > 0 ? (capital / impliedPool) * impliedValue : 0;
+  const hold = holdDaysFor(age);
+  const txCount = Math.min(12, 2 + Math.ceil(hold / 7));
+  const perTx = cheapestGas(p.chains);
+  const gas = txCount * perTx;
+  const opportunity = model.econ_apr * capital * (hold / 365);
+  const net = expectedPayout - dilution - gas - opportunity;
+  const weeks = Math.max(1, Math.round(hold / 7));
+  const totalHours = model.farm_setup_minutes / 60 + (model.farm_weekly_minutes / 60) * weeks;
+  const perHour = net / totalHours;
+  const verdict = perHour >= model.econ_now_per_hour ? 'farm_now' : perHour >= model.econ_thin_per_hour ? 'thin' : 'skip';
+  return {
+    capital_at_risk: round2(capital),
+    plan_usd: planUsd,
+    plan_capped: capped,
+    tvl_share_pct: Number((share * 100).toPrecision(4)),
+    expected_payout: round2(expectedPayout),
+    dilution_cost: round2(dilution),
+    gas_cost: round2(gas),
+    opportunity_cost: round2(opportunity),
+    net_usd: round2(net),
+    total_hours: round2(totalHours),
+    net_per_hour: round2(perHour),
+    verdict_econ: verdict,
+  };
+}
+
+/** Gas per transaction on the row's cheapest chain: the minimum across every chain it runs on. */
+function cheapestGas(chains: string[]): number {
+  if (chains.length === 0) return GAS_DEFAULT_TX;
+  return Math.min(...chains.map((c) => gasPerTx([c])));
 }
 
 /** How much capital one farm position needs, from the protocol's own TVL. */
@@ -1784,6 +2196,7 @@ export function radarRow(row: BoardRow): RadarRow {
     rank_stability: row.model.rank_stability,
     name_excluded: row.name_excluded,
     farm_verdict: row.farm_verdict,
+    farm_econ: row.farm_econ,
   };
 }
 
@@ -1847,11 +2260,14 @@ function bootstrapCurves(protocols: SnapshotProtocol[], runs: number, winsorPct:
  * renders without recomputing the model.
  */
 export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): { board: BoardRow[]; radar: RadarData } {
+  // The validation's clock: the snapshot's own as_of, so ages never read the wall clock.
+  NOW_MS = Date.parse(`${snapshot.as_of}T00:00:00Z`);
   const { board, curve, odds: radarOdds } = buildBoardCore(snapshot, model);
 
   // Held-out quality of both halves, stated in the dashboard's model panel and the dossier.
   const liveFit = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
   const loo = leaveOneOutSpearman(liveFit);
+  const curveVal = validateCurve(snapshot.protocols, model);
   const early_size = board.filter((r) => !snapshot.watchlist.includes(r.slug)).length;
   const stats: FitStats = {
     slope: round4(curve.slope),
@@ -1871,6 +2287,9 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     odds_logistic_brier: radarOdds.cv.logisticBrier,
     odds_blend_brier: radarOdds.cv.blendBrier,
     odds_kept_terms: radarOdds.cv.keptTerms.flat(),
+    curve_oof_miss_x: curveVal.median_oof_miss_x,
+    curve_loo_miss_x: curveVal.terms.length > 0 ? curveVal.terms[0]!.loo_miss_x : 0,
+    curve_kept_terms: curveVal.adopted,
     protocols_seen: snapshot.protocols.length,
     watchlist_count: snapshot.watchlist.length,
     early_pre_token: early_size,
@@ -1898,6 +2317,7 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
       blend_brier: radarOdds.cv.blendBrier,
       kept_terms: radarOdds.cv.keptTerms,
     },
+    curve_validation: curveVal,
     rows: board.map(radarRow),
     live: liveRows(snapshot),
   };

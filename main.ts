@@ -110,3 +110,38 @@ process.stdout.write(
     `FINAL HELD-OUT POOLED AUC   ${radar.stats.odds_auc.toFixed(4)}\n` +
     `FINAL HELD-OUT POOLED BRIER ${radar.stats.odds_brier.toFixed(4)}\n`,
 );
+
+// The size curve's own honest test, prominent: term by term, LOO and walk-forward, keep or reject.
+const cvCurve = radar.curve_validation;
+const xMul = (n: number) => `x${n.toFixed(2)}`;
+process.stdout.write(
+  `\nsize-curve validation (term-by-term, ${cvCurve.protocol_count} live-token protocols, ` +
+    `median miss on implied mcap, capped at ${cvCurve.log10_cap} decade = x10; ` +
+    `keep rule: improves BOTH leave-one-out and walk-forward by ${cvCurve.keep_eps} decades):\n` +
+    `  term                  params   LOO miss (with)     walk-forward miss (with)  verdict\n`,
+);
+for (const t of cvCurve.terms) {
+  const name = (t.term === 'category_offset' ? '+category offset' : t.term === 'placebo_slug' ? 'placebo slugs' : t.term === 'age' ? '+age' : t.term === 'growth_7d' ? '+7d growth' : '+chain count').padEnd(21);
+  const params = String(t.added_params).padEnd(8);
+  const loo = `${xMul(t.loo_miss_x)} -> ${xMul(t.loo_with_x)}`.padEnd(19);
+  const wf = `${xMul(t.walkforward_miss_x)} -> ${xMul(t.walkforward_with_x)}`.padEnd(25);
+  process.stdout.write(`  ${name}  ${params}  ${loo}  ${wf}  ${t.kept ? 'KEEP' : 'REJECT'} — ${t.note}\n`);
+}
+process.stdout.write(
+  `ADOPTED: ${cvCurve.adopted.length > 0 ? cvCurve.adopted.join(', ') : 'none — the radar-5 base curve stands'}\n` +
+    `MEDIAN OUT-OF-FOLD MISS (walk-forward): x${radar.stats.curve_oof_miss_x.toFixed(2)}\n`,
+);
+
+// Farm economics v2, prominent: net dollars per hour on three sample rows.
+const sample = board.filter((r) => ['Ethereum', 'Solana', 'Arbitrum'].some((c) => r.chains.includes(c))).slice(0, 3);
+process.stdout.write(
+  `\nfarm economics v2 (net $/h: payout - dilution - gas - 5% APR opportunity, over setup + weekly hours; farm_now >= $2/h, thin $0.25-2/h, skip < $0.25/h):\n`,
+);
+for (const r of sample) {
+  const e = r.farm_econ;
+  process.stdout.write(
+    `  #${r.rank} ${r.name} (${r.chains[0]}): plan $${e.capital_at_risk}${e.plan_capped ? ' (capped at 0.05% of TVL)' : ''}, ` +
+      `payout $${e.expected_payout.toFixed(2)} - dilution $${e.dilution_cost.toFixed(2)} - gas $${e.gas_cost.toFixed(2)} - opp $${e.opportunity_cost.toFixed(2)} ` +
+      `= net $${e.net_usd.toFixed(2)} / ${e.total_hours.toFixed(1)} h = $${e.net_per_hour.toFixed(2)}/h -> ${e.verdict_econ}\n`,
+  );
+}
