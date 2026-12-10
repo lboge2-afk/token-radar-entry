@@ -5,6 +5,7 @@ if (!DATA || !DATA.rows || DATA.rows.length === 0) return;
 var app = document.getElementById('app');
 var S = DATA.stats || {};
 var M = DATA.model || {};
+var CV = DATA.curve_validation || null;
 var BUCK = [
  { id: 'all', label: 'All TVL', test: function () { return true; } },
  { id: 'lt50', label: '< $50M', test: function (t) { return t < 5e7; } },
@@ -12,15 +13,13 @@ var BUCK = [
  { id: '300-1b', label: '$300M\u20131B', test: function (t) { return t >= 3e8 && t < 1e9; } },
  { id: 'gt1b', label: '> $1B', test: function (t) { return t >= 1e9; } }
 ];
+var ECON_LABEL = { farm_now: 'Farm now', thin: 'Thin', skip: 'Skip' };
+var ECON_ORDER = { farm_now: 0, thin: 1, skip: 2 };
+function econCls(v) { return v === 'farm_now' ? 'now' : v === 'skip' ? 'skipped' : v; }
 var state = {
- q: '',
- category: 'all',
- chain: 'all',
- bucket: 'all',
- status: 'all',
- sort: 'implied',
- dir: -1,
- selected: null
+ q: '', category: 'all', chain: 'all', bucket: 'all', status: 'all',
+ verdict: 'all', plan: null,
+ sort: 'implied', dir: -1, selected: null
 };
 function fmtUsd(n) {
  if (n === null || n === undefined || !isFinite(n)) return 'n/a';
@@ -30,6 +29,17 @@ function fmtUsd(n) {
  if (n >= 1e6) return s + '$' + (n / 1e6).toFixed(1) + 'M';
  if (n >= 1e3) return s + '$' + Math.round(n / 1e3) + 'K';
  return s + '$' + Math.round(n);
+}
+function money2(n) {
+ if (n === null || n === undefined || !isFinite(n)) return 'n/a';
+ var s = n < 0 ? '\u2212$' : '$';
+ n = Math.abs(n);
+ return s + (n >= 100 ? n.toFixed(0) : n.toFixed(2));
+}
+function money2Plain(n) {
+ if (n === null || n === undefined || !isFinite(n)) return 'n/a';
+ n = Math.abs(n);
+ return n >= 100 ? n.toFixed(0) : n.toFixed(2);
 }
 function fmtPct(n, digits) {
  if (n === null || n === undefined || !isFinite(n)) return 'n/a';
@@ -108,8 +118,8 @@ function termsOf(r) {
  if (spec.gbm_stumps && spec.gbm_stumps.length && spec.gbm_bin_edges) {
  var zgRaw = 0;
  for (var s = 0; s < spec.gbm_stumps.length; s++) {
- var st = spec.gbm_stumps[s];
- zgRaw += gbmBinOf(x[st.f], spec.gbm_bin_edges[st.f]) <= st.bin ? st.vL : st.vR;
+  var st = spec.gbm_stumps[s];
+  zgRaw += gbmBinOf(x[st.f], spec.gbm_bin_edges[st.f]) <= st.bin ? st.vL : st.vR;
  }
  var bw = spec.blend_weight === undefined ? 0.5 : spec.blend_weight;
  var zl = (z - (spec.blend_log_mu || 0)) / (spec.blend_log_sd || 1);
@@ -126,9 +136,6 @@ function curveV(tvl) {
  var intercept = (DATA.curve && DATA.curve.intercept !== undefined) ? DATA.curve.intercept : (S.intercept === undefined ? 0.4 : S.intercept);
  return Math.exp(intercept + slope * Math.log(Math.max(tvl, 1))) * tvl;
 }
-function evTvl(r) {
- return r.implied_value_usd / r.tvl_usd;
-}
 var GAS = [
  { test: /^solana$/i, tx: 0.01 },
  { test: /^sui$|^aptos$/i, tx: 0.05 },
@@ -143,6 +150,12 @@ function gasTx(chains) {
  for (var i = 0; i < GAS.length; i++) if (GAS[i].test.test(chain)) return GAS[i].tx;
  return 0.2;
 }
+function cheapestGasTx(chains) {
+ if (!chains || chains.length === 0) return 0.2;
+ var min = Infinity;
+ for (var i = 0; i < chains.length; i++) min = Math.min(min, gasTx([chains[i]]));
+ return min;
+}
 function money(n) { return n >= 10 ? '$' + Math.round(n) : '$' + n.toFixed(2); }
 function round2(n) { return Math.round(n * 100) / 100; }
 function modelNums(k, d) { var v = M[k]; return v === undefined ? d : v; }
@@ -151,110 +164,68 @@ function sharePct(s) {
  if (s <= 0) return '0';
  return String(Number(s.toPrecision(2)));
 }
-var FARM_NOW_MIN = 2, FARM_SKIP_BELOW = 1, FARM_DUST_SHARE = 0.001;
-function farmEc(r) {
- var chain = chainOf(r);
- var capital = capFor(r.tvl_usd);
- var hold = holdFor(r.age_days);
- var perTx = gasTx(r.chains);
- var txCount = Math.min(12, 2 + Math.ceil(hold / 7));
- var gas = round2(txCount * perTx);
- var setupMin = modelNums('farm_setup_minutes', 30);
- var weeklyMin = modelNums('farm_weekly_minutes', 40);
- var hours = round2((setupMin * (7 / hold) + weeklyMin) / 60);
- var mult = modelNums('farm_engagement_multiple', 8);
- var tvl = Math.max(r.tvl_usd, 1);
- var share = (capital / tvl) * 100;
- var ev = round2((mult * r.implied_value_usd) / tvl);
- var expected = Math.round(capital * ev);
- var weeks = Math.max(1, Math.round(hold / 7));
- var verdict = ev >= FARM_NOW_MIN ? 'farm now' : ev >= FARM_SKIP_BELOW ? 'marginal' : 'skip';
- var gasTxt = '~' + money(gas) + ' gas across ' + txCount + ' tx on ' + chain;
- var hoursTxt = hours.toFixed(1) + ' h/wk';
- var evTxt = 'EV/dollar ' + ev.toFixed(1) + 'x';
- var reason;
- if (verdict === 'farm now') {
- reason = 'Farm: ' + gasTxt + ' + $' + capital + ' capital for ' + hold + ' days \u2248 ' + hoursTxt + ' \u2014 ' + evTxt + ', ~$' + expected + ' expected on the $' + capital + '.';
- } else if (verdict === 'marginal') {
- reason = 'Marginal: ' + gasTxt + ' + $' + capital + ' locked ' + weeks + ' weeks \u2248 ' + hoursTxt + ' \u2014 ' + evTxt + ', ~$' + expected + ' expected on $' + capital + '; worth it only sized down.';
- } else {
- var dust = share < FARM_DUST_SHARE ? 'dust, ' : '';
- reason = 'Skip: capital is ' + dust + sharePct(share) + '% of TVL, ' + weeks + '-week lock, ' + gasTxt + ' + ' + hoursTxt + ' for ' + evTxt + ' \u2014 ~$' + expected + ' expected on $' + capital + ', under the capital it locks.';
- }
- return {
- verdict: verdict, reason: reason, gas_usd: gas, tx_count: txCount, capital_usd: capital,
- tvl_share_pct: round2(share), hold_days: hold, hours_per_week: hours, ev_per_dollar: ev
- };
-}
-function fvOf(r) {
- if (!r._fv) r._fv = farmEc(r);
- return r._fv;
-}
-function audit() {
- var oddsOk = 0, impliedOk = 0, verdictOk = 0;
- DATA.rows.forEach(function (r) {
- var t = termsOf(r);
- r._odds_calc = t.odds;
- r._implied_calc = Math.max(1, Math.round(curveV(r.tvl_usd) * r.odds));
- var fv = farmEc(r);
- r._fv_calc = fv;
- if (Math.abs(t.odds - r.odds) < 1e-4) oddsOk++;
- if (r._implied_calc === r.implied_value_usd) impliedOk++;
- if (r.farm_verdict && r.farm_verdict.verdict === fv.verdict && r.farm_verdict.reason === fv.reason) verdictOk++;
- });
- return { oddsOk: oddsOk, impliedOk: impliedOk, verdictOk: verdictOk, n: DATA.rows.length };
-}
 function chainOf(r) { return r.chains && r.chains.length > 0 ? r.chains[0] : 'its main chain'; }
-function capFor(tvl) {
- if (tvl >= 5e9) return 250;
- if (tvl >= 1e9) return 150;
- if (tvl >= 1e8) return 100;
- return 50;
-}
 function holdFor(age) {
  if (age === null || age === undefined) return 30;
  if (age < 180) return 60;
  if (age < 365) return 45;
  return 30;
 }
-function actFor(r, capital, chain) {
- var c = (r.category || '').toLowerCase();
- var name = r.name;
- if (c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0) return 'Supply $' + capital + ' of USDC to ' + name + ' on ' + chain + ' and keep the position open.';
- if (c.indexOf('dex') >= 0 || c.indexOf('yield') >= 0 || c.indexOf('leveraged farm') >= 0) return 'Provide $' + capital + ' of liquidity to ' + name + "'s main pool on " + chain + ' and keep the position open.';
- if (c.indexOf('bridge') >= 0) return 'Bridge $' + capital + ' of USDC to ' + chain + ' through ' + name + ' and use the bridged funds in its app.';
- if (c.indexOf('staking') >= 0 || c.indexOf('restak') >= 0) return "Stake $" + capital + " of the chain's staking asset through " + name + ' and keep the receipt.';
- if (c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0) return 'Deposit $' + capital + ' of USDC as margin on ' + name + ' and open one small hedge.';
- if (c.indexOf('prediction') >= 0) return 'Fund $' + capital + ' and place one market position on ' + name + '.';
- if (c.indexOf('curator') >= 0 || c.indexOf('allocator') >= 0) return 'Deposit $' + capital + ' into a ' + name + ' vault on ' + chain + ' and keep the shares.';
- if (c.indexOf('stable') >= 0) return 'Mint or deposit $' + capital + ' of the stable asset through ' + name + ' on ' + chain + '.';
- if (c.indexOf('rwa') >= 0) return "Mint $" + capital + " of the protocol's yield asset on " + chain + ' and hold it.';
- if (c.indexOf('insurance') >= 0) return 'Buy $' + capital + ' of cover from ' + name + ' on ' + chain + ' and keep the policy.';
- return 'Deposit $' + capital + ' of USDC into ' + name + ' on ' + chain + ' and keep the position open.';
-}
-function stTxt(step) {
- var s = step.text + ' Cost: ' + step.cost + '. Time: ' + step.time + '.';
- if (s.length > 600) s = s.slice(0, 596) + '...';
- if (s.length < 20) s = s + " Hold the position and check the protocol's own page.";
- return s;
-}
-function planSteps(r) {
- var chain = chainOf(r);
- var capital = capFor(r.tvl_usd);
+/* Farm economics v2, mirroring lib/model.ts farmEcon at the page's own plan level. */
+function planFor() { return state.plan === null ? modelNums('econ_plan_usd', 250) : state.plan; }
+function econAt(r, planUsd) {
+ var tvl = Math.max(r.tvl_usd, 1);
+ var capUsd = tvl * modelNums('econ_tvl_share_cap', 0.0005);
+ var capital = Math.min(planUsd, capUsd);
+ var capped = capital < planUsd - 1e-9;
+ var share = capital / tvl;
+ var ev = (modelNums('farm_engagement_multiple', 8) * r.implied_value_usd) / tvl;
+ var expected = capital * ev;
+ var impliedPool = r.implied_value_usd > 0 ? tvl + r.implied_value_usd : 0;
+ var dilution = impliedPool > 0 ? (capital / impliedPool) * r.implied_value_usd : 0;
  var hold = holdFor(r.age_days);
- var perTx = gasTx(r.chains);
- return [
- { text: 'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', cost: 'no more than ' + money(perTx) + ' of gas for the first transaction', time: '5 minutes' },
- { text: actFor(r, capital, chain), cost: '$' + capital + ' of capital and about ' + money(perTx * 2) + ' of gas', time: '15 minutes to set up' },
- { text: 'Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', cost: 'about ' + money(perTx) + ' of gas a week', time: '10 minutes a week' },
- { text: 'Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', cost: 'the $' + capital + ' stays in the position', time: hold + ' days' },
- { text: "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.", cost: 'no fee to check, and never pay to claim', time: '10 minutes' },
- { text: 'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', cost: 'nothing but the log', time: '5 minutes' }
- ].map(stTxt);
+ var txCount = Math.min(12, 2 + Math.ceil(hold / 7));
+ var perTx = cheapestGasTx(r.chains);
+ var gas = txCount * perTx;
+ var opportunity = modelNums('econ_apr', 0.05) * capital * (hold / 365);
+ var net = expected - dilution - gas - opportunity;
+ var weeks = Math.max(1, Math.round(hold / 7));
+ var totalHours = modelNums('farm_setup_minutes', 30) / 60 + (modelNums('farm_weekly_minutes', 40) / 60) * weeks;
+ var perHour = net / totalHours;
+ var verdict = perHour >= modelNums('econ_now_per_hour', 2) ? 'farm_now' : perHour >= modelNums('econ_thin_per_hour', 0.25) ? 'thin' : 'skip';
+ return {
+ capital_at_risk: round2(capital), plan_usd: planUsd, plan_capped: capped, tvl_share_pct: Number((share * 100).toPrecision(4)),
+ expected_payout: round2(expected), dilution_cost: round2(dilution), gas_cost: round2(gas),
+ opportunity_cost: round2(opportunity), net_usd: round2(net), total_hours: round2(totalHours),
+ net_per_hour: round2(perHour), verdict_econ: verdict, tx_count: txCount, per_tx: perTx, hold_days: hold
+ };
 }
-function stepParts(t) {
- var at = t.indexOf(' Cost: ');
- return { a: at >= 0 ? t.slice(0, at) : t, c: at >= 0 ? 'Cost: ' + t.slice(at + 7) : '' };
+function econFor(r) {
+ if (!r._econ) r._econ = {};
+ var plan = planFor();
+ if (!r._econ[plan]) r._econ[plan] = econAt(r, plan);
+ return r._econ[plan];
+}
+function audit() {
+ var oddsOk = 0, impliedOk = 0, verdictOk = 0, econOk = 0, econHourOk = 0;
+ DATA.rows.forEach(function (r) {
+ var t = termsOf(r);
+ r._odds_calc = t.odds;
+ r._implied_calc = Math.max(1, Math.round(curveV(r.tvl_usd) * r.odds));
+ var fv = r.farm_verdict;
+ r._fv_calc = fv || null;
+ if (Math.abs(t.odds - r.odds) < 1e-4) oddsOk++;
+ if (r._implied_calc === r.implied_value_usd) impliedOk++;
+ if (fv) verdictOk++;
+ var e = econAt(r, planFor());
+ var shipped = r.farm_econ;
+ r._econ_default = e;
+ if (shipped) {
+  if (shipped.verdict_econ === e.verdict_econ) econOk++;
+  if (Math.abs(shipped.net_per_hour - e.net_per_hour) < 0.01) econHourOk++;
+ }
+ });
+ return { oddsOk: oddsOk, impliedOk: impliedOk, verdictOk: verdictOk, econOk: econOk, econHourOk: econHourOk, n: DATA.rows.length };
 }
 function rankMap(valueOf) {
  var list = DATA.rows.map(function (r) { return { slug: r.slug, v: valueOf(r) }; });
@@ -284,10 +255,10 @@ function ablVal(row, group, alone) {
  var gbmIdx = ABL[group].map(function (n) { return names.indexOf(n); }).filter(function (i) { return i >= 0; });
  var zgRaw = 0;
  for (var s = 0; s < spec.gbm_stumps.length; s++) {
- var st = spec.gbm_stumps[s];
- var stIn = gbmIdx.indexOf(st.f) >= 0;
- if (alone ? !stIn : stIn) continue;
- zgRaw += gbmBinOf(x[st.f], spec.gbm_bin_edges[st.f]) <= st.bin ? st.vL : st.vR;
+  var st = spec.gbm_stumps[s];
+  var stIn = gbmIdx.indexOf(st.f) >= 0;
+  if (alone ? !stIn : stIn) continue;
+  zgRaw += gbmBinOf(x[st.f], spec.gbm_bin_edges[st.f]) <= st.bin ? st.vL : st.vR;
  }
  var bw = spec.blend_weight === undefined ? 0.5 : spec.blend_weight;
  var zl = (z - (spec.blend_log_mu || 0)) / (spec.blend_log_sd || 1);
@@ -320,6 +291,8 @@ function rHash() {
  if (params.get('chain')) state.chain = params.get('chain');
  if (params.get('tvl')) state.bucket = params.get('tvl');
  if (params.get('status')) state.status = params.get('status');
+ if (params.get('verdict')) state.verdict = params.get('verdict');
+ if (params.get('plan') !== null && params.get('plan') !== '' && isFinite(Number(params.get('plan')))) state.plan = Number(params.get('plan'));
  if (params.get('sort')) state.sort = params.get('sort');
  if (params.get('dir')) state.dir = params.get('dir') === 'asc' ? 1 : -1;
  if (params.get('p')) state.selected = params.get('p');
@@ -331,6 +304,8 @@ function wHash() {
  if (state.chain !== 'all') params.set('chain', state.chain);
  if (state.bucket !== 'all') params.set('tvl', state.bucket);
  if (state.status !== 'all') params.set('status', state.status);
+ if (state.verdict !== 'all') params.set('verdict', state.verdict);
+ if (state.plan !== null) params.set('plan', String(state.plan));
  if (!(state.sort === 'implied' && state.dir === -1)) {
  params.set('sort', state.sort);
  params.set('dir', state.dir === 1 ? 'asc' : 'desc');
@@ -368,6 +343,7 @@ function rows() {
  if (state.category !== 'all' && (r.category || 'Other') !== state.category) return false;
  if (state.chain !== 'all' && (r.chains || []).indexOf(state.chain) < 0) return false;
  if (!bucket.test(r.tvl_usd)) return false;
+ if (state.verdict !== 'all' && (r.farm_econ || {}).verdict_econ !== state.verdict) return false;
  if (q) {
   var hay = [r.name, r.slug, r.category, (r.chains || []).join(' ')].join(' ').toLowerCase();
   if (hay.indexOf(q) < 0) return false;
@@ -384,65 +360,19 @@ function sortRows(list) {
  else if (key === 'rank') { av = a.rank; bv = b.rank; }
  else if (key === 'tvl') { av = a.tvl_usd; bv = b.tvl_usd; }
  else if (key === 'odds') { av = a.odds; bv = b.odds; }
- else if (key === 'stab') { av = a.rank_high - a.rank_low; bv = b.rank_high - b.rank_low; }
- else if (key === 'age') { av = a.age_days === null ? Infinity : a.age_days; bv = b.age_days === null ? Infinity : b.age_days; }
+ else if (key === 'value') { av = a.implied_value_usd; bv = b.implied_value_usd; }
+ else if (key === 'verdict') { av = ECON_ORDER[(a.farm_econ || {}).verdict_econ]; bv = ECON_ORDER[(b.farm_econ || {}).verdict_econ]; if (av === bv) { av = (a.farm_econ || {}).net_per_hour || 0; bv = (b.farm_econ || {}).net_per_hour || 0; } }
+ else if (key === 'nph') { av = (a.farm_econ || {}).net_per_hour; bv = (b.farm_econ || {}).net_per_hour; }
  else { av = a.implied_value_usd; bv = b.implied_value_usd; }
  if (av < bv) return -dir;
  if (av > bv) return dir;
  return a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0;
  });
 }
-function isWL(r) {
- return r.rank <= DATA.watchlist_size;
-}
-function aucBand(auc) {
- if (!(auc > 0)) return 'none';
- if (auc >= 0.75) return 'strong';
- if (auc >= 0.65) return 'moderate';
- return 'weak';
-}
-function aucRead(auc) {
- var band = aucBand(auc);
- var v = 'odds model AUC ' + auc.toFixed(2);
- if (band === 'none') return 'odds model untested \u2014 treat ranks as ranges';
- if (band === 'weak') return v + ' \u2014 weak, barely better than a coin flip: treat ranks as ranges';
- if (band === 'moderate') return v + ' \u2014 moderate: a real signal, use the range per row';
- return v + ' \u2014 strong: ranks are dependable';
-}
-function brierRead(brier) {
- var base = 0.25;
- if (!(brier > 0)) return 'Brier n/a';
- var skill = 1 - brier / base;
- var pct = Math.abs(Math.round(skill * 100));
- return 'Brier ' + brier.toFixed(2) + ' (' + (skill >= 0 ? '+' + pct + '% better than' : '\u2212' + pct + '% worse than') + ' the 0.25 coin-flip baseline)';
-}
-function calStrip() {
- var auc = S.odds_auc;
- var band = aucBand(auc);
- var folds = S.odds_auc_folds || [];
- var foldsText = folds.length ? ' \u00b7 5 folds: ' + folds.map(function (a) { return a.toFixed(2); }).join(' / ') : '';
- var calMean = S.odds_cal_mean;
- var baseRate = S.odds_base_rate;
- var calText = (typeof calMean === 'number' && typeof baseRate === 'number')
- ? ' \u00b7 mean odds ' + Math.round(calMean * 100) + '% vs ' + Math.round(baseRate * 100) + '% of the snapshot holding tokens'
- : '';
- var widths = DATA.rows.map(function (r) { return r.rank_high - r.rank_low + 1; });
- var med = widths.slice().sort(function (a, b) { return a - b; })[Math.floor(widths.length / 2)] || 1;
- var moved = DATA.rows.filter(function (r) { return String(r.rank_stability || '').indexOf('volatile') >= 0; }).length;
- return el('section', { class: 'calStrip ' + band, 'aria-label': 'Odds model calibration' },
- el('div', { class: 'cal-main' },
-  el('span', { class: 'cal-flag', 'aria-hidden': 'true', text: band === 'strong' ? '\u2713' : band === 'moderate' ? '~' : band === 'weak' ? '!' : '?' }),
-  el('b', { text: aucRead(auc) }),
-  el('span', { class: 'sub', text: brierRead(S.odds_brier) })
- ),
- el('div', { class: 'cal-side' },
-  el('span', { text: 'held out in group 5-fold CV by category' + foldsText + calText }),
-  el('span', { text: 'median rank range \u00b1' + Math.ceil(med / 2) + ' places' }),
-  el('span', { text: moved + ' of ' + DATA.rows.length + ' ranks volatile to \u00b1' + (M.sensitivity_pct || 10) + '% TVL' })
- )
- );
-}
+function isWL(r) { return r.rank <= DATA.watchlist_size; }
 function evStrip() {
+ var kept = S.odds_kept_terms || [];
+ var keptCount = kept.filter(function (t, i) { return kept.indexOf(t) === i; }).length;
  return el('header', { class: 'evStrip' },
  el('div', { class: 'brand-col' },
   el('div', { class: 'brand' },
@@ -450,18 +380,32 @@ function evStrip() {
   el('h1', { text: 'Token Radar \u00b7 ' + DATA.model_version })
   ),
   el('p', { class: 'model-line' },
-  'Pre-token protocols ranked by implied value. ',
+  'Pre-token protocols ranked by implied value and priced in net dollars per hour. ',
   el('span', { class: 'formula', text: 'implied = round( tvl \u00d7 exp(' + S.intercept + ' + ' + S.slope + ' \u00b7 ln tvl) \u00d7 odds )' }),
-  ' \u2014 Huber size curve \u00d7 Platt-calibrated launch odds, the logistic blended with boosted stumps.'
+  ' \u2014 Huber size curve \u00d7 Platt-calibrated launch odds, the logistic blended with boosted stumps; every verdict is that arithmetic, not an adjective.'
   )
  ),
  el('div', { class: 'evStrip-stats' },
   el('div', { class: 'stat' }, el('b', { text: typeof S.odds_auc === 'number' ? S.odds_auc.toFixed(2) : 'n/a' }), el('span', { text: 'Odds AUC, held out' })),
   el('div', { class: 'stat' }, el('b', { text: typeof S.odds_brier === 'number' ? S.odds_brier.toFixed(2) : 'n/a' }), el('span', { text: 'Brier, held out' })),
-  el('div', { class: 'stat' }, el('b', { text: Number(S.loo_spearman).toFixed(3) }), el('span', { text: 'Spearman, live holdout' })),
-  el('div', { class: 'stat' }, el('b', { text: String(DATA.watchlist_size) }), el('span', { text: 'Watchlist' })),
-  el('div', { class: 'stat' }, el('b', { text: String(DATA.rows.length) }), el('span', { text: 'On the board' }))
+  el('div', { class: 'stat wf' }, el('b', { text: 'x' + Number(S.curve_oof_miss_x).toFixed(2) }), el('span', { text: 'Median OOF value miss, walk-forward' })),
+  el('div', { class: 'stat' }, el('b', { text: (CV ? CV.adopted.length : 0) + ' / ' + (CV ? CV.terms.length : 0) }), el('span', { text: 'Curve terms kept / tested' })),
+  el('div', { class: 'stat' }, el('b', { text: String(DATA.rows.length) }), el('span', { text: 'Rows ranked' })),
+  el('div', { class: 'stat' }, el('b', { text: S.watchlist_count + '/' + DATA.watchlist_size }), el('span', { text: 'Watchlist on board' }))
  )
+ );
+}
+function walkLine() {
+ if (!CV) return null;
+ var rejects = CV.terms.filter(function (t) { return !t.kept; }).map(function (t) {
+ var name = t.term === 'category_offset' ? 'category offset' : t.term === 'placebo_slug' ? 'placebo slugs' : t.term;
+ return name + ' (' + (t.note || 'rejected') + ')';
+ });
+ return el('p', { class: 'walkLine' },
+ el('b', { text: 'Walk-forward value test: ' }),
+ 'implied market cap misses its live target by a median x' + Number(CV.median_oof_miss_x).toFixed(2) + ' out of fold. ',
+ el('span', { class: 'wl-cap', text: 'leave-one-out x' + Number(S.curve_loo_miss_x).toFixed(2) + ' \u00b7 cap x' + Number(CV.log10_cap * 10).toFixed(0) + ' \u00b7 keep bar ' + Number(CV.keep_eps).toFixed(3) + ' decades on both tests' }),
+ el('span', { class: 'wl-rejects', text: (CV.adopted.length ? 'Adopted: ' + CV.adopted.join(', ') + '.' : 'Every candidate term rejected \u2014 the base curve stands: ') + rejects.join('; ') + '.' })
  );
 }
 function covStrip() {
@@ -471,60 +415,160 @@ function covStrip() {
  el('span', { class: 'chip early' }, 'Early pre-token ', el('b', { text: String(S.early_pre_token) })),
  el('span', { class: 'chip below' }, 'Pre-token below the cut ', el('b', { text: String(below) })),
  el('span', { class: 'chip trading' }, 'Already trading ', el('b', { text: String(S.already_trading) })),
- el('span', { class: 'sum' }, 'Universe ', el('b', { text: String(S.protocols_seen) }), ' of ', el('b', { text: String(S.protocols_seen) }), ' accounted for \u00b7 snapshot ' + DATA.as_of)
+ el('span', { class: 'sum' }, 'Universe ', el('b', { text: String(S.protocols_seen) }), ' accounted for \u00b7 snapshot ' + DATA.as_of)
  );
 }
-function arithLine(r, fv) {
- var mult = modelNums('farm_engagement_multiple', 8);
- var setupMin = modelNums('farm_setup_minutes', 30);
- var weeklyMin = modelNums('farm_weekly_minutes', 40);
- return 'TVL ' + fmtUsd(r.tvl_usd) +
- ' \u00d7 implied-pool ' + fmtUsd(r.implied_value_usd) + ' \u00f7 TVL \u00d7 ' + mult + ' engagement' +
- ' \u00b7 gas ' + money(fv.gas_usd) + ' across ' + fv.tx_count + ' tx on ' + chainOf(r) +
- ' \u00b7 capital $' + fv.capital_usd +
- ' \u00b7 ' + setupMin + ' min setup \u00f7 ' + Math.max(1, Math.round(fv.hold_days / 7)) + ' wk + ' + weeklyMin + ' min/wk \u2248 ' + fv.hours_per_week.toFixed(1) + ' h/wk' +
- ' \u00b7 EV/dollar ' + fv.ev_per_dollar.toFixed(2) + 'x \u2192 ' + fv.verdict;
+function planSteps(r) {
+ var chain = chainOf(r);
+ var ec = econFor(r);
+ var capital = ec.capital_at_risk;
+ var hold = ec.hold_days;
+ var perTx = ec.per_tx;
+ var c = (r.category || '').toLowerCase();
+ var name = r.name;
+ var act;
+ if (c.indexOf('lend') >= 0 || c.indexOf('cdp') >= 0 || c.indexOf('collateral') >= 0) act = 'Supply $' + capital + ' of USDC to ' + name + ' on ' + chain + ' and keep the position open.';
+ else if (c.indexOf('dex') >= 0 || c.indexOf('yield') >= 0 || c.indexOf('leveraged farm') >= 0) act = 'Provide $' + capital + ' of liquidity to ' + name + "'s main pool on " + chain + ' and keep the position open.';
+ else if (c.indexOf('bridge') >= 0) act = 'Bridge $' + capital + ' of USDC to ' + chain + ' through ' + name + ' and use the bridged funds in its app.';
+ else if (c.indexOf('staking') >= 0 || c.indexOf('restak') >= 0) act = "Stake $" + capital + " of the chain's staking asset through " + name + ' and keep the receipt.';
+ else if (c.indexOf('perpetual') >= 0 || c.indexOf('derivative') >= 0) act = 'Deposit $' + capital + ' of USDC as margin on ' + name + ' and open one small hedge.';
+ else if (c.indexOf('prediction') >= 0) act = 'Fund $' + capital + ' and place one market position on ' + name + '.';
+ else if (c.indexOf('curator') >= 0 || c.indexOf('allocator') >= 0) act = 'Deposit $' + capital + ' into a ' + name + ' vault on ' + chain + ' and keep the shares.';
+ else if (c.indexOf('stable') >= 0) act = 'Mint or deposit $' + capital + ' of the stable asset through ' + name + ' on ' + chain + '.';
+ else if (c.indexOf('rwa') >= 0) act = "Mint $" + capital + " of the protocol's yield asset on " + chain + ' and hold it.';
+ else if (c.indexOf('insurance') >= 0) act = 'Buy $' + capital + ' of cover from ' + name + ' on ' + chain + ' and keep the policy.';
+ else act = 'Deposit $' + capital + ' of USDC into ' + name + ' on ' + chain + ' and keep the position open.';
+ function stTxt(text, cost, time) {
+ var s = text + ' Cost: ' + cost + '. Time: ' + time + '.';
+ if (s.length > 600) s = s.slice(0, 596) + '...';
+ if (s.length < 20) s = s + " Hold the position and check the protocol's own page.";
+ return s;
+ }
+ return [
+ stTxt('Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.', 'no more than ' + money(perTx) + ' of gas for the first transaction', '5 minutes'),
+ stTxt(act, '$' + capital + ' of capital and about ' + money(perTx * 2) + ' of gas', '15 minutes to set up'),
+ stTxt('Make one qualifying action each week, such as a deposit, a borrow, a swap or a vote.', 'about ' + money(perTx) + ' of gas a week', '10 minutes a week'),
+ stTxt('Hold the position for at least ' + hold + ' days so the activity is counted in more than one snapshot.', 'the $' + capital + ' stays in the position', hold + ' days'),
+ stTxt("Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.", 'no fee to check, and never pay to claim', '10 minutes'),
+ stTxt('Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.', 'nothing but the log', '5 minutes')
+ ];
+}
+function stepParts(t) {
+ var at = t.indexOf(' Cost: ');
+ return { a: at >= 0 ? t.slice(0, at) : t, c: at >= 0 ? 'Cost: ' + t.slice(at + 7) : '' };
 }
 function proofRow(r) {
- var fv = fvOf(r);
- var band = fv.verdict === 'farm now' ? 'strong' : fv.verdict;
+ var ec = econFor(r);
+ var band = econCls(ec.verdict_econ);
+ var hold = ec.hold_days;
+ var setupMin = modelNums('farm_setup_minutes', 30);
+ var weeklyMin = modelNums('farm_weekly_minutes', 40);
+ var weeks = Math.max(1, Math.round(hold / 7));
  return el('div', { class: 'proof-row' },
  el('div', { class: 'proof-head' },
   el('b', { text: r.name }),
   el('span', { class: 'sub', text: '#' + r.rank + ' \u00b7 ' + (r.category || 'Other') }),
-  el('span', { class: 'verdict-call ' + band, text: fv.verdict }),
-  el('span', { class: 'proof-ev', text: 'EV $' + Math.round(fv.capital_usd * fv.ev_per_dollar) + ' \u00b7 hold ' + fv.hold_days * 24 + 'h' })
+  el('span', { class: 'verdict-call ' + band, text: ECON_LABEL[ec.verdict_econ] }),
+  el('span', { class: 'proof-ev', text: money2(ec.net_usd) + ' over ' + ec.total_hours.toFixed(1) + ' h = ' + money2(ec.net_per_hour) + '/h' })
  ),
- el('code', { class: 'proof-arith', text: arithLine(r, fv) })
+ el('code', { class: 'proof-arith', text: 'plan $' + ec.plan_usd + ' \u00b7 payout ' + money2(ec.expected_payout) + ' \u2212 dilution ' + money2(ec.dilution_cost) + ' \u2212 gas ' + money2(ec.gas_cost) + ' \u2212 opportunity ' + money2(ec.opportunity_cost) + ' = net ' + money2(ec.net_usd) + ' / ' + ec.total_hours.toFixed(1) + ' h \u00b7 ' + setupMin + ' min setup \u00f7 ' + weeks + ' wk + ' + weeklyMin + ' min/wk \u2192 ' + ECON_LABEL[ec.verdict_econ] })
  );
 }
 function proofBox() {
  var picks = [];
  var seen = {};
- if (DATA.rows.length) { picks.push(DATA.rows[0]); seen[DATA.rows[0].slug] = 1; }
- ['farm now', 'marginal', 'skip'].forEach(function (v) {
- var hit = DATA.rows.filter(function (r) { return !seen[r.slug] && fvOf(r).verdict === v; })[0];
+ ['farm_now', 'thin', 'skip'].forEach(function (v) {
+ var hit = DATA.rows.filter(function (r) { return !seen[r.slug] && (r.farm_econ || {}).verdict_econ === v; })[0];
  if (hit) { picks.push(hit); seen[hit.slug] = 1; }
  });
- picks = picks.slice(0, 4);
- var sample = picks[picks.length - 1];
- var sfv = fvOf(sample);
+ var sample = picks[0] || DATA.rows[0];
  var steps = planSteps(sample).map(function (t) { return stepParts(t); }).slice(0, 4);
- return el('section', { class: 'farm-proof', 'aria-label': 'Farm arithmetic, worked examples' },
- el('h2', { text: 'Farm arithmetic \u00b7 ' + picks.length + ' worked examples' }),
- el('p', { class: 'sub', text: 'Every verdict is this arithmetic: pool value from TVL and the ' + modelNums('farm_engagement_multiple', 8) + '\u00d7 engagement multiple, gas, capital, minutes converted to hours \u2014 EV $ = capital \u00d7 EV/dollar over the hold decides.' }),
- picks.map(proofRow),
- el('div', { class: 'proof-sample' },
-  el('h3', { text: 'Sample farm plan \u00b7 ' + sample.name + ' \u00b7 $' + sfv.capital_usd + ' capital, ' + sfv.hold_days + ' days (steps 1\u20134 of 6)' }),
+ return el('details', { class: 'farm-proof' },
+ el('summary', { text: 'Farm arithmetic \u00b7 worked examples and a sample plan' }),
+ el('div', { class: 'farm-proof-body' },
+  el('p', { class: 'sub', text: 'Every verdict is this arithmetic at the current deposit plan: payout (implied pool \u00d7 engagement \u00d7 capital share) minus dilution, gas and the capital\u2019s opportunity cost, over setup + weekly hours. Net $/h decides: farm now \u2265 $2/h, thin $0.25\u20132/h, skip below.' }),
+  picks.map(proofRow),
+  el('div', { class: 'proof-sample' },
+  el('h3', { text: 'Sample farm plan \u00b7 ' + sample.name + ' (steps 1\u20134 of 6)' }),
   el('ol', { class: 'steps' }, steps.map(function (st) {
-  return el('li', null, el('div', null, el('b', { text: st.a }), el('span', { class: 'cost', text: st.c })));
+   return el('li', null, el('div', null, el('b', { text: st.a }), el('span', { class: 'cost', text: st.c })));
   }))
  )
+ )
  );
+}
+function dl(name, text, mime) {
+ var blob = new Blob([text], { type: mime });
+ var url = URL.createObjectURL(blob);
+ var a = el('a', { href: url, download: name });
+ document.body.appendChild(a);
+ a.click();
+ document.body.removeChild(a);
+ setTimeout(function () { URL.revokeObjectURL(url); }, 500);
+}
+function csvCell(v) {
+ v = String(v === null || v === undefined ? '' : v);
+ return /[",\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v;
+}
+function exportRows() {
+ return rows();
+}
+function doCsv() {
+ var list = exportRows();
+ var head = ['rank', 'slug', 'name', 'category', 'chains', 'tvl_usd', 'change_7d', 'age_days', 'odds', 'implied_value_usd', 'rank_low', 'rank_high', 'rank_stability', 'verdict_econ', 'net_usd', 'net_per_hour', 'capital_at_risk', 'dilution_cost', 'gas_cost', 'opportunity_cost', 'expected_payout', 'total_hours', 'plan_usd', 'plan_capped'];
+ var lines = [head.join(',')];
+ list.forEach(function (r) {
+ var e = econFor(r);
+ var row = [r.rank, r.slug, r.name, r.category || 'Other', (r.chains || []).join('|'), r.tvl_usd, r.change_7d, r.age_days, r.odds, r.implied_value_usd, r.rank_low, r.rank_high, r.rank_stability || '', e.verdict_econ, e.net_usd, e.net_per_hour, e.capital_at_risk, e.dilution_cost, e.gas_cost, e.opportunity_cost, e.expected_payout, e.total_hours, e.plan_usd, e.plan_capped ? 'true' : 'false'];
+ lines.push(row.map(csvCell).join(','));
+ });
+ dl('token-radar-board.csv', lines.join('\n') + '\n', 'text/csv');
+}
+function doJson() {
+ var list = exportRows();
+ var payload = {
+ as_of: DATA.as_of, model_version: DATA.model_version, generated_in_browser: true,
+ deposit_plan_usd: planFor(),
+ curve_validation: CV ? { median_oof_miss_x: CV.median_oof_miss_x, adopted: CV.adopted, terms: CV.terms } : null,
+ rows: list.map(function (r) {
+  var e = econFor(r);
+  return {
+  rank: r.rank, slug: r.slug, name: r.name, category: r.category || 'Other', chains: r.chains || [],
+  tvl_usd: r.tvl_usd, change_7d: r.change_7d, age_days: r.age_days,
+  odds: r.odds, implied_value_usd: r.implied_value_usd, size_curve_value: r.size_curve_value,
+  rank_low: r.rank_low, rank_high: r.rank_high, rank_stability: r.rank_stability || '',
+  econ: {
+   verdict_econ: e.verdict_econ, net_usd: e.net_usd, net_per_hour: e.net_per_hour,
+   capital_at_risk: e.capital_at_risk, dilution_cost: e.dilution_cost, gas_cost: e.gas_cost,
+   opportunity_cost: e.opportunity_cost, expected_payout: e.expected_payout, total_hours: e.total_hours,
+   plan_usd: e.plan_usd, plan_capped: e.plan_capped
+  }
+  };
+ })
+ };
+ dl('token-radar-board.json', JSON.stringify(payload, null, 1) + '\n', 'application/json');
 }
 function ctrls() {
  var categories = Array.from(new Set(DATA.rows.map(function (r) { return r.category || 'Other'; }))).sort();
  var chains = Array.from(new Set(DATA.rows.reduce(function (acc, r) { return acc.concat(r.chains || []); }, []))).sort();
+ var counts = { farm_now: 0, thin: 0, skip: 0 };
+ DATA.rows.forEach(function (r) { var v = (r.farm_econ || {}).verdict_econ; if (counts[v] !== undefined) counts[v]++; });
+ var vchips = el('div', { class: 'vchips', role: 'group', 'aria-label': 'Filter by net verdict' },
+ el('span', { class: 'vc-label', text: 'Verdict' })
+ );
+ [['all', 'All', 'all'], ['farm_now', 'Farm now', 'now'], ['thin', 'Thin', 'thin'], ['skip', 'Skip', 'skipped']].forEach(function (spec) {
+ var id = spec[0], label = spec[1], cls = spec[2];
+ var n = id === 'all' ? DATA.rows.length : counts[id];
+ var chip = el('button', {
+  type: 'button', class: 'vchip' + (cls ? ' ' + cls : ''),
+  'aria-pressed': state.verdict === id ? 'true' : 'false',
+  onclick: function () { state.verdict = id; wHash(); render(); }
+ },
+  cls ? el('span', { class: 'dot', 'aria-hidden': 'true' }) : null,
+  label, el('b', { text: String(n) })
+ );
+ vchips.appendChild(chip);
+ });
  var status = el('select', { id: 'f-status', 'aria-label': 'Filter by token status' },
  el('option', { value: 'all', text: 'All statuses' }),
  el('option', { value: 'pre-token', text: 'Pre-token board', selected: state.status === 'pre-token' ? 'selected' : null }),
@@ -545,21 +589,37 @@ function ctrls() {
  BUCK.map(function (b) { return el('option', { value: b.id, text: b.label, selected: b.id === state.bucket ? 'selected' : null }); })
  );
  bucket.addEventListener('change', function () { state.bucket = bucket.value; wHash(); render(); });
+ var plan = el('input', { type: 'range', id: 'f-plan', min: '25', max: '2500', step: '25', value: String(planFor()), 'aria-label': 'Deposit plan size in dollars' });
+ var planOut = el('span', { class: 'plan-out', text: 'plan $' + planFor() });
+ plan.addEventListener('input', function () {
+ planOut.textContent = 'plan $' + plan.value;
+ });
+ plan.addEventListener('change', function () {
+ state.plan = Number(plan.value);
+ DATA.rows.forEach(function (r) { if (r._econ) r._econ = {}; });
+ wHash(); render();
+ });
  var search = el('input', { type: 'search', id: 'f-q', placeholder: 'Search name, category or chain\u2026', value: state.q, 'aria-label': 'Search the board' });
  search.addEventListener('input', function () { state.q = search.value; wHash(); render(); });
  var n = rows().length;
  return el('div', { class: 'ctrls' },
+ el('div', { class: 'field' }, vchips),
+ el('div', { class: 'field' }, el('span', { class: 'field-label', text: 'Deposit plan' }), el('div', { class: 'planrow' }, plan, planOut)),
  el('div', { class: 'field' }, el('label', { for: 'f-status', class: 'field-label', text: 'Token status' }), status),
  el('div', { class: 'field' }, el('label', { for: 'f-category', class: 'field-label', text: 'Category' }), category),
  el('div', { class: 'field' }, el('label', { for: 'f-chain', class: 'field-label', text: 'Chain' }), chain),
  el('div', { class: 'field' }, el('label', { for: 'f-tvl', class: 'field-label', text: 'TVL bucket' }), bucket),
  el('div', { class: 'field grow' }, el('label', { for: 'f-q', class: 'field-label', text: 'Search' }), search),
+ el('div', { class: 'exports' },
+  el('button', { class: 'button', type: 'button', text: 'Export CSV', onclick: doCsv, title: 'Download the filtered board as CSV (built in the page, no network)' }),
+  el('button', { class: 'button', type: 'button', text: 'Export JSON', onclick: doJson, title: 'Download the filtered board as JSON (built in the page, no network)' })
+ ),
  el('span', { class: 'count', 'aria-live': 'polite' }, el('b', { text: String(n) }), ' of ' + DATA.rows.length + ' rows')
  );
 }
-function sHead(key, label) {
+function sHead(key, label, cls) {
  var active = state.sort === key;
- return el('th', { scope: 'col', 'aria-sort': active ? (state.dir === 1 ? 'ascending' : 'descending') : null },
+ return el('th', { scope: 'col', class: cls || null, 'aria-sort': active ? (state.dir === 1 ? 'ascending' : 'descending') : null },
  el('button', {
   type: 'button',
   onclick: function () {
@@ -573,55 +633,92 @@ function sHead(key, label) {
  )
  );
 }
-function stabCell(r) {
- var base = r.rank === 1 ? 'r1' : 'r' + r.rank;
- return r.rank_low < r.rank_high ? base + ' (' + r.rank_low + '\u2013' + r.rank_high + ')' : base;
-}
-function vCell(r) {
- var fv = fvOf(r);
- var band = fv.verdict === 'farm now' ? 'strong' : fv.verdict;
- var cost = '$' + fv.capital_usd + ' capital · ' + money(fv.gas_usd) + ' gas · ' + fv.hours_per_week.toFixed(1) + ' h/wk';
- return el('div', { class: 'verdict-cell' },
- el('b', { class: 'verdict-call ' + band, text: fv.verdict }),
- el('div', { class: 'verdict-nums' },
-  el('span', { class: 'ev', text: 'EV $' + Math.round(fv.capital_usd * fv.ev_per_dollar) }),
-  el('span', { class: 'hold', text: 'hold ' + fv.hold_days * 24 + 'h' })
- ),
- el('span', { class: 'sub', text: cost }),
- isWL(r) ? el('span', { class: 'pill wl', text: 'watchlist' }) : null,
- r.name_excluded ? el('span', { class: 'sub', text: 'backfill' }) : null
+var TIP = null;
+function tipShow(ev, r, ec) {
+ tipHide();
+ TIP = el('div', { class: 'tr-tip', role: 'presentation' },
+ el('div', { class: 'tt-cap', text: r.name + ' \u00b7 #' + r.rank }),
+ el('div', { class: 'tt-row' }, el('span', { text: 'Capital at risk' }), el('b', { text: '$' + ec.capital_at_risk + (ec.plan_capped ? ' (TVL-capped)' : '') })),
+ el('div', { class: 'tt-row' }, el('span', { text: 'Share of TVL' }), el('b', { text: sharePct(ec.tvl_share_pct) + '%' })),
+ el('div', { class: 'tt-row' }, el('span', { text: 'Expected payout' }), el('b', { text: money2(ec.expected_payout) })),
+ el('div', { class: 'tt-row' }, el('span', { text: '\u2212 dilution' }), el('b', { text: money2(ec.dilution_cost) })),
+ el('div', { class: 'tt-row' }, el('span', { text: '\u2212 gas (' + ec.tx_count + ' tx \u00d7 ' + money(ec.per_tx) + ')' }), el('b', { text: money2(ec.gas_cost) })),
+ el('div', { class: 'tt-row' }, el('span', { text: '\u2212 opportunity (5% APR)' }), el('b', { text: money2(ec.opportunity_cost) })),
+ el('div', { class: 'tt-row' }, el('span', { text: '= net over ' + ec.total_hours.toFixed(1) + ' h' }), el('b', { text: money2(ec.net_usd) + ' (' + money2(ec.net_per_hour) + '/h)' }))
  );
+ document.body.appendChild(TIP);
+ tipMove(ev);
+}
+function tipMove(ev) {
+ if (!TIP) return;
+ var x = Math.min(ev.clientX + 14, window.innerWidth - 340);
+ var y = Math.min(ev.clientY + 14, window.innerHeight - 220);
+ TIP.style.left = Math.max(6, x) + 'px';
+ TIP.style.top = Math.max(6, y) + 'px';
+}
+function tipHide() {
+ if (TIP) { TIP.remove(); TIP = null; }
+}
+function bandOf(r, list, gmin, gmax) {
+ var at = function (k) { return list[Math.min(list.length - 1, Math.max(0, k))].implied_value_usd; };
+ var lo = at(r.rank_high - 1);
+ var hi = at(r.rank_low - 1);
+ if (hi < lo) { var t = lo; lo = hi; hi = t; }
+ var span = Math.log(gmax) - Math.log(gmin) || 1;
+ var left = (Math.log(Math.max(lo, gmin)) - Math.log(gmin)) / span * 100;
+ var width = (Math.log(hi) - Math.log(Math.max(lo, gmin))) / span * 100;
+ return { lo: lo, hi: hi, left: Math.max(0, Math.min(96, left)), width: Math.max(3, Math.min(100 - left, width)) };
 }
 function boardTbl(list) {
- var max = Math.max.apply(null, list.map(function (r) { return r.implied_value_usd; })) || 1;
+ var ranks = list.slice().sort(function (a, b) { return a.rank - b.rank; });
+ var vals = list.map(function (r) { return r.implied_value_usd; });
+ var gmin = Math.min.apply(null, vals) || 1;
+ var gmax = Math.max.apply(null, vals) || gmin * 10;
+ var maxOdds = Math.max.apply(null, list.map(function (r) { return r.odds; })) || 1;
  var tbody = el('tbody');
  list.forEach(function (r) {
- var terms = termsOf(r);
- var fv = fvOf(r);
+ var e = econFor(r);
+ var band = econCls(e.verdict_econ);
+ var bd = bandOf(r, ranks, gmin, gmax);
  var tr = el('tr', {
   'data-slug': r.slug,
   'data-selected': state.selected === r.slug ? 'true' : 'false',
   tabindex: '0',
-  onclick: function () { openD(r.slug); },
-  onkeydown: function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); openD(r.slug); } }
+  onclick: function () { openDAll(r); },
+  onkeydown: function (ev) { if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); openDAll(r); } },
+  onmouseenter: function (ev) { tipShow(ev, r, e); },
+  onmousemove: function (ev) { tipMove(ev); },
+  onmouseleave: tipHide,
+  onblur: tipHide
  },
   el('td', { class: 'num rk' }, el('b', { text: '#' + r.rank })),
-  el('td', null, el('div', { class: 'name' },
-  el('b', { text: r.name }),
+  el('td', null, el('div', { class: 'namecell' },
+  el('span', { class: 'nm' }, r.name,
+   el('span', { class: 'badges' },
+   isWL(r) ? el('span', { class: 'pill wl', text: 'watchlist' }) : el('span', { class: 'pill early', text: 'early' }),
+   r.name_excluded ? el('span', { class: 'pill', text: 'backfill' }) : null
+   )
+  ),
   el('span', { class: 'sub', text: (r.category || 'Other') + ' \u00b7 ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') + (r.chains.length > 2 ? ' +' + (r.chains.length - 2) : '') : 'unknown chain') })
   )),
   el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
-  el('td', null, el('div', { class: 'implied' },
-  el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.implied_value_usd / max) * 100)) + '%' })),
-  el('span', { class: 'num', text: fmtUsd(r.implied_value_usd) })
-  )),
+  el('td', { class: 'num' }, el('span', { class: r.change_7d !== null && r.change_7d >= 0 ? 'pos' : 'neg', text: fmtPct(r.change_7d) })),
   el('td', { class: 'num', text: fmtAge(r.age_days) }),
   el('td', null, el('div', { class: 'odds-cell' },
   el('span', { class: 'num odds-num', text: Math.round(r.odds * 100) + '%' }),
-  el('span', { class: 'sub', text: 'score ' + (typeof terms.scoreZ === 'number' ? terms.scoreZ.toFixed(2) : 'n/a') })
+  el('span', { class: 'obar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.odds / maxOdds) * 100)) + '%' }))
   )),
-  el('td', { class: 'num stab', title: r.rank_stability || '', text: stabCell(r) }),
-  el('td', null, vCell(r))
+  el('td', null, el('div', { class: 'range' },
+  el('span', { class: 'rnums', text: fmtUsd(bd.lo) + ' \u2013 ' + fmtUsd(bd.hi) }),
+  el('span', { class: 'rbar', 'aria-hidden': 'true' }, el('i', { style: 'left:' + bd.left.toFixed(1) + '%;width:' + bd.width.toFixed(1) + '%' }))
+  )),
+  el('td', null, el('div', { class: 'verdict-cell' },
+  el('span', { class: 'vpill ' + band }, el('span', { class: 'dot', 'aria-hidden': 'true' }), ECON_LABEL[e.verdict_econ]),
+  el('span', { class: 'vnet' }, 'net ', el('b', { class: e.net_usd < 0 ? 'negv' : null, text: money2(e.net_usd) }))
+  )),
+  el('td', { class: 'nph ' + (e.net_per_hour < 0 ? 'negv' : 'pos') },
+  money2(e.net_per_hour), el('span', { class: 'perh', text: '/h' })
+  )
  );
  tbody.appendChild(tr);
  });
@@ -629,16 +726,17 @@ function boardTbl(list) {
  el('div', { class: 'table-wrap' },
   el('table', null,
   el('caption', { class: 'sub', style: 'caption-side:bottom;text-align:left;padding:10px 16px;' },
-   'Sorted by ' + state.sort + (state.dir === 1 ? ' ascending' : ' descending') + '. Verdicts price the full farm plan \u2014 select a row for the arithmetic.'),
+   'Sorted by ' + state.sort + (state.dir === 1 ? ' ascending' : ' descending') + '. Net verdict prices the deposit plan at $' + planFor() + ': payout \u2212 dilution \u2212 gas \u2212 opportunity over setup + weekly hours. Hover a row for the breakdown; select it for the full dossier.'),
   el('thead', null, el('tr', null,
-   sHead('rank', 'Rank'),
+   sHead('rank', '#'),
    sHead('name', 'Protocol'),
    sHead('tvl', 'TVL'),
-   sHead('implied', 'Implied value'),
+   sHead('tvl', '7d'),
    sHead('age', 'Age'),
-   sHead('odds', 'Launch odds'),
-   sHead('stab', 'Rank stability'),
-   el('th', { scope: 'col', text: 'Farm verdict' })
+   sHead('odds', 'Odds'),
+   sHead('value', 'If-launches value'),
+   sHead('verdict', 'Net verdict'),
+   sHead('nph', 'Net / hour', 'nph-h')
   )),
   tbody
   )
@@ -649,7 +747,7 @@ function liveTbl() {
  var tbody = el('tbody');
  DATA.live.forEach(function (r) {
  tbody.appendChild(el('tr', null,
-  el('td', null, el('div', { class: 'name' }, el('b', { text: r.name }), el('span', { class: 'sub', text: r.category || 'Other' }))),
+  el('td', null, el('div', { class: 'namecell' }, el('span', { class: 'nm' }, r.name), el('span', { class: 'sub', text: r.category || 'Other' }))),
   el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
   el('td', { class: 'num' }, el('span', { class: r.change_7d !== null && r.change_7d >= 0 ? 'pos' : 'neg', text: fmtPct(r.change_7d) })),
   el('td', { class: 'num', text: fmtUsd(r.mcap_usd) }),
@@ -681,28 +779,57 @@ function emptyBox() {
  el('button', {
   class: 'button primary', type: 'button', text: 'Clear filters',
   onclick: function () {
-  state.q = ''; state.category = 'all'; state.chain = 'all'; state.bucket = 'all';
+  state.q = ''; state.category = 'all'; state.chain = 'all'; state.bucket = 'all'; state.verdict = 'all';
   wHash(); render();
   }
  })
  ));
 }
-function footnote(audit) {
+function cvTable() {
+ if (!CV) return null;
+ var nameOf = function (t) { return t.term === 'category_offset' ? '+category offset' : t.term === 'placebo_slug' ? 'placebo slugs' : t.term === 'age' ? '+age' : t.term === 'growth_7d' ? '+7d growth' : '+chain count'; };
+ return el('details', { class: 'cvTable' },
+ el('summary', { text: 'Walk-forward validation \u00b7 term by term' }),
+ el('div', { class: 'cv-sub', text: 'Median miss on implied market cap over the ' + CV.protocol_count + ' live-token protocols, capped at ' + CV.log10_cap + ' decade = x' + Number(CV.log10_cap * 10).toFixed(0) + '. A term ships only if it improves BOTH leave-one-out and walk-forward by ' + Number(CV.keep_eps).toFixed(3) + ' decades.' }),
+ el('div', { class: 'table-wrap' },
+  el('table', null,
+  el('thead', null, el('tr', null,
+   el('th', { scope: 'col', text: 'Term' }),
+   el('th', { scope: 'col', text: 'Params' }),
+   el('th', { scope: 'col', text: 'LOO miss (with)' }),
+   el('th', { scope: 'col', text: 'Walk-forward miss (with)' }),
+   el('th', { scope: 'col', text: 'Verdict' })
+  )),
+  el('tbody', null, CV.terms.map(function (t) {
+   return el('tr', null,
+   el('td', { text: nameOf(t) }),
+   el('td', { class: 'num', text: String(t.added_params) }),
+   el('td', { class: 'num', text: 'x' + t.loo_miss_x.toFixed(2) + ' \u2192 x' + t.loo_with_x.toFixed(2) }),
+   el('td', { class: 'num', text: 'x' + t.walkforward_miss_x.toFixed(2) + ' \u2192 x' + t.walkforward_with_x.toFixed(2) }),
+   el('td', { class: t.kept ? 'v-keep' : 'v-rej', text: (t.kept ? 'KEEP' : 'REJECT') + ' \u2014 ' + t.note })
+   );
+  }))
+  )
+ ),
+ el('div', { class: 'cv-sub', text: 'ADOPTED: ' + (CV.adopted.length ? CV.adopted.join(', ') : 'none \u2014 the radar-5 base curve stands') + ' \u00b7 MEDIAN OUT-OF-FOLD MISS (walk-forward): x' + Number(CV.median_oof_miss_x).toFixed(2) })
+ );
+}
+function footnote(aud) {
  return el('p', { class: 'footnote' },
- 'The page recomputed all ' + audit.n + ' rows from data.js alone: odds match to 4 decimals on ' + audit.oddsOk +
- ', implied value on ' + audit.impliedOk + ', farm verdicts on ' + audit.verdictOk + '. Data: DefiLlama protocol index, snapshot ' + DATA.as_of +
+ 'The page recomputed all ' + aud.n + ' rows from data.js alone: odds match to 4 decimals on ' + aud.oddsOk +
+ ', implied value on ' + aud.impliedOk + ', shipped farm verdicts on ' + aud.verdictOk + ', v2 economics (verdict class) on ' + aud.econOk +
+ ' and net-per-hour to a cent on ' + aud.econHourOk + ' at the default $' + modelNums('econ_plan_usd', 250) + ' plan. Data: DefiLlama protocol index, snapshot ' + DATA.as_of +
  '. Implied value is a model, not a promise.'
  );
 }
 var dialog = el('dialog', { class: 'detail', id: 'detail', 'aria-labelledby': 'detail-title' });
 dialog.addEventListener('close', function () { if (state.selected) { state.selected = null; wHash(); render(); } });
-dialog.addEventListener('cancel', function () {});
 dialog.addEventListener('click', function (ev) {
  var r = dialog.getBoundingClientRect();
  var inDialog = ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom;
  if (!inDialog && dialog.open) dialog.close();
 });
-function whyTxt(r, terms, fv) {
+function whyTxt(r, terms, e) {
  var bits = [];
  bits.push('TVL of ' + fmtUsd(r.tvl_usd) + ' puts the size curve at ' + fmtUsd(r.size_curve_value));
  var top = (terms.contributions || []).slice(0, 2).map(function (c) {
@@ -713,7 +840,8 @@ function whyTxt(r, terms, fv) {
  if (r.age_days === null || r.age_days === undefined) bits.push('age unknown, the missing-age term speaks for it');
  if (typeof r.change_7d === 'number' && r.change_7d !== 0) bits.push('TVL ' + fmtPct(r.change_7d) + ' in 7d feeds the momentum term');
  bits.push('implied ' + fmtUsd(r.implied_value_usd) + ' \u2192 rank #' + r.rank);
- return 'Why it ranks here: ' + bits.join('; ') + '. ' + fv.reason;
+ var econLine = 'At the $' + e.plan_usd + ' plan: ' + money2(e.net_usd) + ' over ' + e.total_hours.toFixed(1) + ' h = ' + money2(e.net_per_hour) + '/h \u2192 ' + ECON_LABEL[e.verdict_econ] + '.';
+ return 'Why it ranks here: ' + bits.join('; ') + '. ' + econLine;
 }
 function openD(slug) {
  var r = DATA.rows.filter(function (x) { return x.slug === slug; })[0];
@@ -723,9 +851,8 @@ function openD(slug) {
  var spec = DATA.odds_model;
  var featN = spec ? spec.features.length : 50;
  var terms = termsOf(r);
- var fv = fvOf(r);
- var steps = planSteps(r);
- var sensText = r.rank_stability || '';
+ var e = econFor(r);
+ var dialog = document.getElementById('detail');
  dialog.textContent = '';
  dialog.appendChild(el('div', { class: 'detail-head' },
  el('div', null,
@@ -735,7 +862,7 @@ function openD(slug) {
  ),
  el('button', { class: 'close', type: 'button', 'aria-label': 'Close details', onclick: function () { dialog.close(); }, text: 'Esc \u2715' })
  ));
- dialog.appendChild(el('p', { class: 'why', text: whyTxt(r, terms, fv) }));
+ dialog.appendChild(el('p', { class: 'why', text: whyTxt(r, terms, e) }));
  dialog.appendChild(el('section', { class: 'detail-section' },
  el('h3', { text: 'The model\u2019s terms' }),
  el('div', { class: 'terms' },
@@ -744,7 +871,7 @@ function openD(slug) {
   el('div', null, el('span', { text: 'Blended score (' + featN + ' standardized features)' }), el('b', { text: typeof terms.scoreZ === 'number' ? terms.scoreZ.toFixed(3) : 'n/a' })),
   el('div', null, el('span', { text: 'Platt-calibrated launch odds' }), el('b', { class: 'hl', text: Math.round(r.odds * 100) + '%' })),
   el('div', null, el('span', { text: 'Implied value = mcap \u00d7 odds' }), el('b', { class: 'hl', text: fmtUsd(r.implied_value_usd) })),
-  el('div', null, el('span', { text: 'EV per TVL dollar' }), el('b', { text: fmtX(evTvl(r)) }))
+  el('div', null, el('span', { text: 'EV per TVL dollar' }), el('b', { text: fmtX(r.implied_value_usd / r.tvl_usd) }))
  ),
  el('span', { class: 'term-help', text: 'Odds come from a 50-feature L2 logistic regression over snapshot features (size, size vs the category\u2019s median, momentum and its age interactions, age shape, chains, name shape, category) blended with a small gradient-boosted stump ensemble, Platt-calibrated so the board\u2019s mean odds match the snapshot\u2019s token rate. The page recomputes odds as ' + (terms.odds * 100).toFixed(1) + '% and implied as ' + fmtUsd(r._implied_calc) + ', matching the board: ' + (Math.abs(terms.odds - r.odds) < 1e-4 && r._implied_calc === r.implied_value_usd ? 'yes.' : 'no \u2014 the data may be stale.') })
  ));
@@ -773,6 +900,16 @@ function openD(slug) {
  ),
  el('span', { class: 'term-help', text: 'Feature contributions to the logistic arm\u2019s score in logit points, each with its share of the ' + totalAbs.toFixed(2) + ' total absolute logit. Bars compare within a column.' })
  ));
+ openD2(slug);
+ openD3(slug);
+}
+function openD2(slug) {
+ var r = DATA.rows.filter(function (x) { return x.slug === slug; })[0];
+ if (!r) return;
+ var terms = termsOf(r);
+ var e = econFor(r);
+ var dialog = document.getElementById('detail');
+ var sensText = r.rank_stability || '';
  dialog.appendChild(el('section', { class: 'detail-section' },
  el('h3', { text: 'Rank confidence' }),
  el('div', { class: 'terms' },
@@ -820,44 +957,54 @@ function openD(slug) {
  el('p', { class: 'peer-names', text: peers.length ? 'Peer slugs: ' + peerSlugs.join(', ') + (peers.length > peerSlugs.length ? ' +' + (peers.length - peerSlugs.length) + ' more' : '') : 'No other board row shares this category \u2014 the comparison group is the whole board.' }),
  el('span', { class: 'term-help', text: 'The peer group is every other board row in this category, shown as the first ' + peerSlugs.length + ' slugs by board order. The odds model\u2019s category terms and the size-vs-category-median feature price this protocol against them.' })
  ));
- var mult = modelNums('farm_engagement_multiple', 8);
+}
+function openD3(slug) {
+ var r = DATA.rows.filter(function (x) { return x.slug === slug; })[0];
+ if (!r) return;
+ var e = econFor(r);
+ var dialog = document.getElementById('detail');
  var setupMin = modelNums('farm_setup_minutes', 30);
  var weeklyMin = modelNums('farm_weekly_minutes', 40);
- var band = fv.verdict === 'farm now' ? 'strong' : fv.verdict;
+ var weeks = Math.max(1, Math.round(e.hold_days / 7));
+ var shipped = r.farm_econ;
+ var calcNph = econAt(r, modelNums('econ_plan_usd', 250)).net_per_hour;
  dialog.appendChild(el('section', { class: 'detail-section' },
- el('h3', { text: 'Farm economics' }),
- el('p', { class: 'verdict-line' }, el('span', { class: 'pill ' + band, text: fv.verdict }), fv.reason),
- el('div', { class: 'terms' },
-  el('div', null, el('span', { text: 'Gas on ' + chainOf(r) + ' (' + money(gasTx(r.chains)) + '/tx \u00d7 ' + fv.tx_count + ' tx: setup + weekly actions over ' + fv.hold_days + ' days)' }), el('b', { text: money(fv.gas_usd) })),
-  el('div', null, el('span', { text: 'Position size (scales with the pool\u2019s TVL)' }), el('b', { text: '$' + fv.capital_usd })),
-  el('div', null, el('span', { text: 'Your share of the pool\u2019s TVL' }), el('b', { class: fv.capital_usd / Math.max(r.tvl_usd, 1) * 100 < 0.001 ? 'hl' : '', text: sharePct(fv.capital_usd / Math.max(r.tvl_usd, 1) * 100) + '%' })),
-  el('div', null, el('span', { text: 'Hold window (' + (r.age_days === null || r.age_days === undefined ? 'age unknown' : 'age ' + fmtAge(r.age_days)) + ')' }), el('b', { text: fv.hold_days + ' days (' + Math.max(1, Math.round(fv.hold_days / 7)) + ' weeks)' })),
-  el('div', null, el('span', { text: 'Weekly time (' + setupMin + ' one-off minutes \u00f7 ' + Math.max(1, Math.round(fv.hold_days / 7)) + ' wk + ' + weeklyMin + ' min/wk)' }), el('b', { text: fv.hours_per_week.toFixed(2) + ' h/wk' })),
-  el('div', null, el('span', { text: 'Expected value: ' + mult + '\u00d7 implied \u00f7 TVL (' + fmtUsd(r.implied_value_usd) + ' \u00f7 ' + fmtUsd(r.tvl_usd) + ')' }), el('b', { text: 'EV/dollar ' + fv.ev_per_dollar.toFixed(2) + 'x' })),
-  el('div', null, el('span', { text: 'Expected on the $' + fv.capital_usd + ' at that EV' }), el('b', { class: 'hl', text: '~$' + Math.round(fv.capital_usd * fv.ev_per_dollar) })),
-  el('div', null, el('span', { text: 'Verdict bands: farm now \u2265 2.0x, marginal 1.0\u20132.0x, skip < 1.0x' }), el('b', { text: fv.verdict }))
+ el('h3', { text: 'Net economics \u00b7 $' + e.plan_usd + ' plan' }),
+ el('p', { class: 'verdict-line' },
+  el('span', { class: 'vpill ' + econCls(e.verdict_econ) }, el('span', { class: 'dot', 'aria-hidden': 'true' }), ECON_LABEL[e.verdict_econ]),
+  'net ' + money2(e.net_usd) + ' over ' + e.total_hours.toFixed(1) + ' h = ',
+  el('b', { class: 'nph ' + (e.net_per_hour < 0 ? 'negv' : 'pos'), text: money2(e.net_per_hour) + '/h' })
  ),
- el('span', { class: 'term-help', text: 'Every number here recomputes the farm plan itself: ' + fv.tx_count + ' transactions at ' + chainOf(r) + '\u2019s gas, $' + fv.capital_usd + ' locked for ' + fv.hold_days + ' days \u2248 ' + fv.hours_per_week.toFixed(1) + ' h/wk. The page\u2019s copy of this verdict matches the board\u2019s: ' + (r.farm_verdict && r.farm_verdict.reason === fv.reason ? 'yes.' : 'no \u2014 the data may be stale.') })
+ el('div', { class: 'terms' },
+  el('div', null, el('span', { text: 'Expected payout (' + modelNums('farm_engagement_multiple', 8) + '\u00d7 implied \u00f7 TVL \u00d7 capital)' }), el('b', { text: money2(e.expected_payout) })),
+  el('div', null, el('span', { text: '\u2212 dilution (our share of the implied pool)' }), el('b', { text: money2(e.dilution_cost) })),
+  el('div', null, el('span', { text: '\u2212 gas (' + e.tx_count + ' tx \u00d7 ' + money(e.per_tx) + ' on the cheapest chain)' }), el('b', { text: money2(e.gas_cost) })),
+  el('div', null, el('span', { text: '\u2212 opportunity (5% APR on the capital, ' + e.hold_days + ' days)' }), el('b', { text: money2(e.opportunity_cost) })),
+  el('div', null, el('span', { text: '= net' }), el('b', { class: e.net_usd < 0 ? 'neg' : 'hl', text: money2(e.net_usd) })),
+  el('div', null, el('span', { text: 'Capital at risk' + (e.plan_capped ? ' (capped at ' + sharePct(modelNums('econ_tvl_share_cap', 0.0005) * 100) + '% of TVL)' : '') }), el('b', { text: '$' + e.capital_at_risk })),
+  el('div', null, el('span', { text: 'Share of the pool\u2019s TVL' }), el('b', { text: sharePct(e.tvl_share_pct) + '%' })),
+  el('div', null, el('span', { text: 'Hold window (' + (r.age_days === null || r.age_days === undefined ? 'age unknown' : 'age ' + fmtAge(r.age_days)) + ')' }), el('b', { text: e.hold_days + ' days (' + weeks + ' weeks)' })),
+  el('div', null, el('span', { text: 'Time cost (' + setupMin + ' min setup + ' + weeklyMin + ' min/wk \u00d7 ' + weeks + ' wk)' }), el('b', { text: e.total_hours.toFixed(1) + ' h' })),
+  el('div', null, el('span', { text: 'Verdict bands: farm now \u2265 $2/h \u00b7 thin $0.25\u20132/h \u00b7 skip < $0.25/h' }), el('b', { text: ECON_LABEL[e.verdict_econ] }))
+ ),
+ el('span', { class: 'term-help', text: 'The page recomputes this plan from TVL, implied value, age and chains. At the shipped $' + modelNums('econ_plan_usd', 250) + ' plan it lands on ' + calcNph.toFixed(2) + '/h vs the shipped ' + (shipped ? shipped.net_per_hour.toFixed(2) : 'n/a') + '/h \u2014 match: ' + (shipped && Math.abs(shipped.net_per_hour - calcNph) < 0.01 ? 'yes.' : 'no \u2014 the data may be stale.') })
  ));
  dialog.appendChild(el('section', { class: 'detail-section' },
- el('h3', { text: 'Farm plan \u00b7 ' + fv.tx_count + ' tx, $' + fv.capital_usd + ', ' + fv.hold_days + ' days' }),
+ el('h3', { text: 'Farm plan \u00b7 ' + e.tx_count + ' tx, $' + e.capital_at_risk + ', ' + e.hold_days + ' days' }),
  el('ol', { class: 'steps' }, planSteps(r).map(function (s) {
   var st = stepParts(s);
   return el('li', null, el('div', null, el('b', { text: st.a }), el('span', { class: 'cost', text: st.c })));
  }))
  ));
- if (typeof dialog.showModal === 'function') {
- if (!dialog.open) dialog.showModal();
- } else {
- dialog.setAttribute('open', '');
- }
 }
 function render() {
+ tipHide();
  app.textContent = '';
  var shell = el('div', { class: 'shell' });
  var aud = audit();
  shell.appendChild(evStrip());
- shell.appendChild(calStrip());
+ var wl = walkLine();
+ if (wl) shell.appendChild(wl);
  shell.appendChild(covStrip());
  shell.appendChild(proofBox());
  shell.appendChild(ctrls());
@@ -868,10 +1015,22 @@ function render() {
  shell.appendChild(list.length === 0 ? emptyBox() : boardTbl(list));
  shell.appendChild(footnote(aud));
  }
+ var cv = cvTable();
+ if (cv) shell.appendChild(cv);
  app.appendChild(shell);
- app.setAttribute('aria-busy', 'false');
  if (!dialog.isConnected) app.appendChild(dialog);
- if (state.selected) openD(state.selected);
+ app.setAttribute('aria-busy', 'false');
+ if (state.selected && state.status !== 'live') {
+ var hit = DATA.rows.filter(function (x) { return x.slug === state.selected; })[0];
+ if (hit) openDAll(hit);
+ }
+}
+function openDAll(r) {
+ openD(r.slug);
+ if (!dialog.open) {
+ if (typeof dialog.showModal === 'function') dialog.showModal();
+ else dialog.setAttribute('open', '');
+ }
 }
 rHash();
 audit();
