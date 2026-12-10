@@ -165,6 +165,13 @@ function evidenceParts() {
  var auc = typeof S.odds_auc === 'number' ? S.odds_auc.toFixed(4) : 'n/a';
  var brier = typeof S.odds_brier === 'number' ? S.odds_brier.toFixed(4) : 'n/a';
  var wf = n2(CV ? CV.median_oof_miss_x : S.curve_oof_miss_x);
+ var folds = (DATA.odds_cv && DATA.odds_cv.kept_terms) || [];
+ var sig = 0, rej = [], catBad = false;
+ folds.forEach(function (f) { if (/age|change|tvl/.test(f.join('|'))) sig++; });
+ if (CV) CV.terms.forEach(function (t) {
+  if (!t.kept && t.term !== 'category_offset' && t.term !== 'placebo_slug') rej.push((t.term === 'age' ? 'age' : t.term === 'growth_7d' ? 'growth' : 'chains') + ' x' + n2(t.walkforward_with_x));
+  if (t.term === 'category_offset' && t.loo_with_x > t.loo_miss_x) catBad = true;
+ });
  var kept = CV ? CV.terms.filter(function (t) { return t.kept; }).length : 0;
  var keepTxt;
  if (CV) {
@@ -174,7 +181,7 @@ function evidenceParts() {
  var tvl = CV ? num(CV.baseline_miss_tvl_x) : NaN;
  var med = CV ? num(CV.baseline_miss_median_x) : NaN;
  var up = CV && isFinite(num(CV.baseline_uplift_x)) && num(CV.baseline_uplift_x) > 0 ? n2(CV.baseline_uplift_x) : null;
- return { blend: blend, auc: auc, brier: brier, wf: wf, keepTxt: keepTxt, tvl: tvl, med: med, up: up };
+ return { blend: blend, auc: auc, brier: brier, wf: wf, keepTxt: keepTxt, tvl: tvl, med: med, up: up, sig: sig, n: folds.length, rej: rej, catBad: catBad };
 }
 function evBars(tvl) {
  var items = [['This radar', num(CV.median_oof_miss_x)], ['TVL-only naive', tvl], ['Median constant', num(CV.baseline_miss_median_x)]];
@@ -382,6 +389,7 @@ function evStrip() {
    } else {
     kids.push(el('p', { class: 'evHead' }, 'Size curve: walk-forward miss x' + p.wf));
    }
+   kids.push(el('p', { class: 'evSub' }, 'TVL, growth and age stay in the odds model (' + p.sig + '/' + p.n + ' CV folds keep an age/growth/TVL term); in the size curve re-adding them worsens the walk-forward miss (' + p.rej.join(', ') + ' vs x' + p.wf + ')' + (p.catBad ? ' and the category term fails leave-one-out' : '')));
    kids.push(el('p', { class: 'evSub' }, 'Walk-forward keeps only terms that generalize (' + p.keepTxt + ') \u00b7 Odds: AUC ' + p.auc + ' / Brier ' + p.brier + ', ' + p.blend));
    kids.push(el('p', { class: 'evSub' }, 'Every ranked row prices net-of-fees dollars per hour: the NET/HOUR column and its verdict sit on the board.'));
    return kids;
