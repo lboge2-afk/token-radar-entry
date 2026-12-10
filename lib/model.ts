@@ -324,6 +324,8 @@ export interface CurveBaseline {
   name: string;
   /** The median out-of-fold miss, capped log10 like the curve's, as a multiple. */
   miss_x: number;
+  /** The same miss before rounding, in capped log10 decades, for exact ratio arithmetic. */
+  miss_log: number | null;
   /** How many of the walk-forward folds it could actually score on. */
   folds: number;
 }
@@ -349,6 +351,8 @@ export interface CurveValidation {
   /** Convenience reads of the two baselines, for the evidence strip: x-multiples. */
   baseline_miss_tvl_x: number;
   baseline_miss_median_x: number;
+  /** The uplift headline: how many times smaller the shipped model's miss is than the best naive anchor's. */
+  baseline_uplift_x: number;
 }
 
 /** A fitted curve stack: the base coefficients plus the adopted terms' fitted parameters. */
@@ -749,7 +753,7 @@ function curveBaselines(pool: SnapshotProtocol[], model: ModelConstants): CurveB
     ['tvl_only_naive', tvlOnly],
     ['median_implied_mcap', medianConst],
   ];
-  return named.map(([name, r]) => ({ name, miss_x: round2(10 ** (r.miss ?? cap)), folds: r.folds }));
+  return named.map(([name, r]) => ({ name, miss_x: round2(10 ** (r.miss ?? cap)), miss_log: r.miss, folds: r.folds }));
 }
 
 /** The leave-one-out miss: refit without one protocol, predict it, median over all of them. */
@@ -817,6 +821,7 @@ function validateCurve(protocols: SnapshotProtocol[], model: ModelConstants): Cu
   }
   const baselines = curveBaselines(live, model);
   const byName = new Map(baselines.map((b) => [b.name, b.miss_x]));
+  const byNameLog = new Map(baselines.map((b) => [b.name, b.miss_log]));
   return {
     protocol_count: live.length,
     log10_cap: cap,
@@ -827,6 +832,11 @@ function validateCurve(protocols: SnapshotProtocol[], model: ModelConstants): Cu
     baselines,
     baseline_miss_tvl_x: byName.get('tvl_only_naive')!,
     baseline_miss_median_x: byName.get('median_implied_mcap')!,
+    // Uplift over the best naive anchor, from the raw (unrounded) capped log10 misses.
+    baseline_uplift_x:
+      byNameLog.get('tvl_only_naive') !== null && byNameLog.get('tvl_only_naive') !== undefined && curWf !== null
+        ? round2(10 ** (byNameLog.get('tvl_only_naive')! - curWf))
+        : 0,
   };
 }
 
