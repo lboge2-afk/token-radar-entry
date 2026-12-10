@@ -319,12 +319,22 @@ export interface CurveTermRow {
   note: string;
 }
 
+/** One naive baseline's walk-forward miss, computed like the curve's own for an honest anchor. */
+export interface CurveBaseline {
+  name: string;
+  /** The median out-of-fold miss, capped log10 like the curve's, as a multiple. */
+  miss_x: number;
+  /** How many of the walk-forward folds it could actually score on. */
+  folds: number;
+}
+
 /**
  * The size curve's honest test, term by term: leave-one-out and walk-forward median misses (capped
  * log10, so a blow-up reads as the cap, not as infinity) over the live-token protocols. `adopted`
  * lists what survived both tests; the shipped `curve` stays the base curve when nothing does, and
  * the table says so. The base row's `walkforward_miss_x` doubles as the model's median
- * out-of-fold miss, reported like the top rivals'.
+ * out-of-fold miss, reported like the top rivals'. `baselines` holds the same folds scored by
+ * naive predictors, so x3.17 has an anchor: a miss is only bad relative to what no model scores.
  */
 export interface CurveValidation {
   protocol_count: number;
@@ -334,6 +344,11 @@ export interface CurveValidation {
   adopted: string[];
   /** The final stack's median out-of-fold miss (the base curve's when nothing was adopted). */
   median_oof_miss_x: number;
+  /** The same walk-forward folds scored by no-model predictors: TVL alone and a median constant. */
+  baselines: CurveBaseline[];
+  /** Convenience reads of the two baselines, for the evidence strip: x-multiples. */
+  baseline_miss_tvl_x: number;
+  baseline_miss_median_x: number;
 }
 
 /** A fitted curve stack: the base coefficients plus the adopted terms' fitted parameters. */
@@ -667,6 +682,76 @@ function walkForwardMiss(pool: SnapshotProtocol[], keys: string[], termMap: Map<
   return meds.length > 0 ? percentile(meds, 50) : null;
 }
 
+/** A naive baseline predictor: log10 mcap from log10 TVL alone (no curve), or from nothing at all. */
+interface BaselineSpec {
+  predict: (p: SnapshotProtocol) => number; // log10 mcap
+}
+
+/** A baseline's capped miss in decades, scored by the same missX arithmetic the curve is held to. */
+function baselineMissX(b: BaselineSpec, p: SnapshotProtocol, cap: number): number {
+  const actual = Math.log10(p.mcap_usd!);
+  return Math.min(cap, Math.abs(b.predict(p) - actual));
+}
+
+/**
+ * The same walk-forward protocol as the curve's own test, scored by a predictor that learns nothing
+ * about mcap/tvl structure: `fit` sees the fit pool only, `predict` then answers every newer
+ * protocol. The median of the cut medians comes back, exactly as walkForwardMiss computes it.
+ */
+function walkForwardBaseline(
+  pool: SnapshotProtocol[],
+  fit: (train: SnapshotProtocol[]) => BaselineSpec | null,
+  cap: number,
+): { miss: number | null; folds: number } {
+  const dated = pool.filter((p) => p.listed_at !== null).sort(
+    (a, b) => (a.listed_at! < b.listed_at! ? -1 : a.listed_at! > b.listed_at! ? 1 : a.slug < b.slug ? -1 : 1),
+  );
+  if (dated.length < 20) return { miss: null, folds: 0 };
+  const meds: number[] = [];
+  for (const cut of CURVE_WF_CUTS) {
+    const nTrain = Math.max(10, Math.floor(cut * dated.length));
+    const test = dated.slice(nTrain);
+    if (test.length === 0) continue;
+    const spec = fit(dated.slice(0, nTrain));
+    if (spec === null) continue;
+    meds.push(percentile(test.map((p) => baselineMissX(spec, p, cap)), 50));
+  }
+  return { miss: meds.length > 0 ? percentile(meds, 50) : null, folds: meds.length };
+}
+
+/** The two honest anchors: rank/price by TVL alone, and a single median implied-mcap constant. */
+function curveBaselines(pool: SnapshotProtocol[], model: ModelConstants): CurveBaseline[] {
+  const cap = model.curve_log10_cap;
+  // (a) TVL-only naive: log10 mcap = slope x log10 TVL, the slope from the fit pool's median ratio.
+  const tvlOnly = walkForwardBaseline(
+    pool,
+    (train) => {
+      const pts = train.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0);
+      if (pts.length === 0) return null;
+      const slopes = pts.map((p) => Math.log10(p.mcap_usd!) / Math.log10(p.tvl_usd)).sort((x, y) => x - y);
+      const slope = slopes[Math.floor(slopes.length / 2)]!;
+      return { predict: (p) => slope * Math.log10(p.tvl_usd) };
+    },
+    cap,
+  );
+  // (b) median-implied-mcap constant: one number, the fit pool's median mcap, for every protocol.
+  const medianConst = walkForwardBaseline(
+    pool,
+    (train) => {
+      const mcaps = train.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0).map((p) => Math.log10(p.mcap_usd!)).sort((x, y) => x - y);
+      if (mcaps.length === 0) return null;
+      const c = mcaps[Math.floor(mcaps.length / 2)]!;
+      return { predict: (p) => c };
+    },
+    cap,
+  );
+  const named: [string, { miss: number | null; folds: number }][] = [
+    ['tvl_only_naive', tvlOnly],
+    ['median_implied_mcap', medianConst],
+  ];
+  return named.map(([name, r]) => ({ name, miss_x: round2(10 ** (r.miss ?? cap)), folds: r.folds }));
+}
+
 /** The leave-one-out miss: refit without one protocol, predict it, median over all of them. */
 function looMiss(live: SnapshotProtocol[], keys: string[], termMap: Map<string, CurveTerm>, model: ModelConstants): number | null {
   if (live.length < 11) return null;
@@ -730,6 +815,8 @@ function validateCurve(protocols: SnapshotProtocol[], model: ModelConstants): Cu
       adopted.push(t.name);
     }
   }
+  const baselines = curveBaselines(live, model);
+  const byName = new Map(baselines.map((b) => [b.name, b.miss_x]));
   return {
     protocol_count: live.length,
     log10_cap: cap,
@@ -737,6 +824,9 @@ function validateCurve(protocols: SnapshotProtocol[], model: ModelConstants): Cu
     terms,
     adopted,
     median_oof_miss_x: round2(10 ** (curWf ?? cap)),
+    baselines,
+    baseline_miss_tvl_x: byName.get('tvl_only_naive')!,
+    baseline_miss_median_x: byName.get('median_implied_mcap')!,
   };
 }
 

@@ -29,6 +29,8 @@ a{color:var(--accent)}
 .stat.wf{border-color:var(--accent);background:var(--accent-soft)}
 .stat.wf b{color:var(--accent)}
 .walkLine{margin-top:var(--s3);padding:var(--s2) var(--s3);background:var(--card);border:1px solid var(--line2);border-left:4px solid var(--accent);border-radius:var(--r8);font-size:13.5px;color:var(--ink);display:flex;flex-wrap:wrap;gap:var(--s1) var(--s3);align-items:baseline}
+.evEvidence{grid-column:1/-1;margin:0;font-family:var(--num);font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;background:var(--card);border:1px solid var(--line2);border-radius:var(--r8);padding:var(--s2) var(--s3)}
+.evEvidence b{color:var(--ink);font-weight:600}
 .walkLine b{font-family:var(--num);font-variant-numeric:tabular-nums}
 .walkLine .wl-rejects{color:var(--muted)}
 .walkLine .wl-cap{font-family:var(--num);font-size:12px;color:var(--muted)}
@@ -131,6 +133,7 @@ td .pos{color:var(--ok)}
 .verdict-cell .vnet{font-family:var(--num);font-variant-numeric:tabular-nums;font-size:12px;color:var(--muted);white-space:nowrap}
 .vnet b{font-weight:600;color:var(--ink)}
 .vnet b.negv{color:var(--negative)}
+.verdict-cell .vplan{font-family:var(--num);font-size:10.5px;line-height:1.35;color:var(--muted);max-width:160px;white-space:normal;font-variant-numeric:tabular-nums}
 .nph{font-family:var(--num);font-variant-numeric:tabular-nums;font-size:19px;font-weight:700;text-align:right;white-space:nowrap}
 .nph.pos{color:var(--ink)}
 .nph.negv{color:var(--negative)}

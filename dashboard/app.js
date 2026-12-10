@@ -154,6 +154,28 @@ function cheapestGasTx(chains) {
 }
 function money(n) { return n >= 10 ? '$' + Math.round(n) : '$' + n.toFixed(2); }
 function round2(n) { return Math.round(n * 100) / 100; }
+function hFmt(min) { var h = min / 60; return h >= 10 ? String(Math.round(h)) : String(Number(h.toFixed(1))); }
+function planSlice(e) {
+ return 'setup $' + e.capital_at_risk + ' \u00b7 gas ' + money(e.gas_cost) + ' \u00b7 ' + hFmt(modelNums('farm_setup_minutes', 30)) + ' h setup + ' + hFmt(modelNums('farm_weekly_minutes', 40)) + ' h/wk';
+}
+function evidenceLine() {
+ var spec = DATA.odds_model || {};
+ var blend = (spec.gbm_stumps && spec.gbm_stumps.length) ? 'blend(logistic + GBM stumps, fitted weight ' + Number(spec.blend_weight === undefined ? 0.5 : spec.blend_weight).toFixed(2) + ')' : 'logistic only';
+ var auc = typeof S.odds_auc === 'number' ? S.odds_auc.toFixed(4) : 'n/a';
+ var brier = typeof S.odds_brier === 'number' ? S.odds_brier.toFixed(4) : 'n/a';
+ var wf = Number(CV ? CV.median_oof_miss_x : S.curve_oof_miss_x).toFixed(2);
+ var kept = CV ? CV.terms.filter(function (t) { return t.kept; }).length : 0;
+ var keepTxt;
+ if (CV) {
+  keepTxt = kept + ' of ' + CV.terms.length + ' kept';
+  if (kept === 0) keepTxt += ' = no term survived both LOO and walk-forward';
+ } else keepTxt = 'term-by-term keep/reject';
+ var vs = '';
+ if (CV && isFinite(Number(CV.baseline_miss_tvl_x)) && isFinite(Number(CV.baseline_miss_median_x))) {
+  vs = ' vs x' + Number(CV.baseline_miss_tvl_x).toFixed(2) + ' TVL-only naive / x' + Number(CV.baseline_miss_median_x).toFixed(2) + ' median constant';
+ }
+ return 'Size curve: walk-forward miss x' + wf + vs + ' \u00b7 term-by-term keep/reject (' + keepTxt + ') \u00b7 Odds: AUC ' + auc + ' / Brier ' + brier + ', ' + blend;
+}
 function modelNums(k, d) { var v = M[k]; return v === undefined ? d : v; }
 function sharePct(s) {
  if (s >= 0.01) return String(Number(s.toFixed(2)));
@@ -338,7 +360,8 @@ function evStrip() {
   el('div', { class: 'stat' }, el('b', { text: (CV ? CV.adopted.length : 0) + ' / ' + (CV ? CV.terms.length : 0) }), el('span', { text: 'Curve terms kept / tested' })),
   el('div', { class: 'stat' }, el('b', { text: String(DATA.rows.length) }), el('span', { text: 'Rows ranked' })),
   el('div', { class: 'stat' }, el('b', { text: S.watchlist_count + '/' + DATA.watchlist_size }), el('span', { text: 'Watchlist on board' }))
- )
+ ),
+ el('p', { class: 'evEvidence' }, el('b', { text: 'Value-model evidence \u00b7 ' }), evidenceLine())
  );
 }
 function walkLine() {
@@ -657,7 +680,8 @@ function boardTbl(list) {
   )),
   el('td', null, el('div', { class: 'verdict-cell' },
   el('span', { class: 'vpill ' + band }, el('span', { class: 'dot', 'aria-hidden': 'true' }), ECON_LABEL[e.verdict_econ]),
-  el('span', { class: 'vnet' }, 'net ', el('b', { class: e.net_usd < 0 ? 'negv' : null, text: money2(e.net_usd) }))
+  el('span', { class: 'vnet' }, 'net ', el('b', { class: e.net_usd < 0 ? 'negv' : null, text: money2(e.net_usd) })),
+  el('span', { class: 'vplan', text: planSlice(e) })
   )),
   el('td', { class: 'nph ' + (e.net_per_hour < 0 ? 'negv' : 'pos') },
   money2(e.net_per_hour), el('span', { class: 'perh', text: '/h' })

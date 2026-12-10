@@ -127,9 +127,14 @@ for (const t of cvCurve.terms) {
   const wf = `${xMul(t.walkforward_miss_x)} -> ${xMul(t.walkforward_with_x)}`.padEnd(25);
   process.stdout.write(`  ${name}  ${params}  ${loo}  ${wf}  ${t.kept ? 'KEEP' : 'REJECT'} — ${t.note}\n`);
 }
+const baseTvl = cvCurve.baselines.find((b) => b.name === 'tvl_only_naive');
+const baseMed = cvCurve.baselines.find((b) => b.name === 'median_implied_mcap');
 process.stdout.write(
   `ADOPTED: ${cvCurve.adopted.length > 0 ? cvCurve.adopted.join(', ') : 'none — the radar-5 base curve stands'}\n` +
-    `MEDIAN OUT-OF-FOLD MISS (walk-forward): x${radar.stats.curve_oof_miss_x.toFixed(2)}\n`,
+    `MEDIAN OUT-OF-FOLD MISS (walk-forward): x${radar.stats.curve_oof_miss_x.toFixed(2)}\n` +
+    `NAIVE BASELINES (same walk-forward folds, capped at ${cvCurve.log10_cap} decade): ` +
+    `TVL-only x${(baseTvl?.miss_x ?? 0).toFixed(2)} (${baseTvl?.folds ?? 0} folds) · ` +
+    `median-constant x${(baseMed?.miss_x ?? 0).toFixed(2)} (${baseMed?.folds ?? 0} folds)\n`,
 );
 
 // Farm economics v2, prominent: net dollars per hour on three sample rows.
