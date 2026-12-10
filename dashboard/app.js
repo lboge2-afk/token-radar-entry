@@ -859,6 +859,7 @@ function openD(slug) {
  el('button', { class: 'close', type: 'button', 'aria-label': 'Close details', onclick: function () { dialog.close(); }, text: 'Esc \u2715' })
  ));
  dialog.appendChild(el('p', { class: 'why', text: whyTxt(r, terms, e) }));
+ openD3(slug);
  dialog.appendChild(el('section', { class: 'detail-section' },
  el('h3', { text: 'The model\u2019s terms' }),
  el('div', { class: 'terms' },
@@ -897,8 +898,7 @@ function openD(slug) {
  el('span', { class: 'term-help', text: 'Feature contributions to the logistic arm\u2019s score in logit points, each with its share of the ' + totalAbs.toFixed(2) + ' total absolute logit. Bars compare within a column.' })
  ));
  openD2(slug);
- openD3(slug);
-}
+ }
 function openD2(slug) {
  var r = rowAt(slug);
  if (!r) return;
