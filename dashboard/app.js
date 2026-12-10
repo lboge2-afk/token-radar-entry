@@ -293,7 +293,7 @@ function wHash() {
  if (next) window.history.replaceState(null, '', '#' + next);
  else if (window.location.hash) window.history.replaceState(null, '', window.location.pathname + window.location.search);
 }
-function tx(t){return el('span',{text:t})}function thc(t){return el('th',{scope:'col',text:t})}function bt(t){return el('b',{text:t})}function kv(a,b){return el('div',null,tx(a),tx(b))}
+function tx(t){return el('span',{text:t})}function thc(t){return el('th',{scope:'col',text:t})}function bt(t){return el('b',{text:t})}function kv(a,b){return el('div',null,typeof a==='string'?tx(a):a,typeof b==='string'?tx(b):b)}
 function el(tag, attrs) {
  var node = document.createElement(tag);
  if (attrs) {
