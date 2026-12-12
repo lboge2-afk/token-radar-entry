@@ -500,6 +500,18 @@ function proofRow(r) {
  el('code', { class: 'proof-arith', text: 'plan $' + ec.plan_usd + ' \u00b7 payout ' + money2(ec.expected_payout) + ' \u2212 dilution ' + money2(ec.dilution_cost) + ' \u2212 gas ' + money2(ec.gas_cost) + ' \u2212 opportunity ' + money2(ec.opportunity_cost) + ' = net ' + money2(ec.net_usd) + ' / ' + ec.total_hours.toFixed(1) + ' h \u00b7 ' + setupMin + ' min setup \u00f7 ' + weeks + ' wk + ' + weeklyMin + ' min/wk \u2192 ' + ECON_LABEL[ec.verdict_econ] })
  );
 }
+function scRow(r, tvl, age, keepAge) {
+ return { r: { implied_value_usd: Math.max(1, Math.round(curveV(tvl) * r.odds)) } };
+}
+function nrStrip() {
+ var nr = DATA.rows.filter(function (r) { return r.age_days === null || r.age_days === undefined; });
+ if (!nr.length) return null;
+ return el('div', { class: 'nr-strip' },
+ el('span', { class: 'nr-badge', text: 'NEVER RANKED' }),
+ el('span', { text: nr.length + ' of ' + DATA.rows.length + ' board rows have no token age on record \u2014 no token, no launch history to rank against \u2014 so each carries a never-ranked badge and the odds model prices it on the missing-age term, not a token age. Rows: ' }),
+ el('span', { class: 'nr-names', text: nr.map(function (r) { return '#' + r.rank + ' ' + r.name; }).join(' \u00b7 ') })
+ );
+}
 function proofBox() {
  var picks = [];
  var seen = {};
@@ -508,14 +520,14 @@ function proofBox() {
  if (hit) { picks.push(hit); seen[hit.slug] = 1; }
  });
  var sample = picks[0] || DATA.rows[0];
- var steps = planSteps(sample).map(function (t) { return stepParts(t); }).slice(0, 4);
- return el('details', { class: 'farm-proof' },
+ var steps = planSteps(sample).map(function (t) { return stepParts(t); });
+ return el('details', { class: 'farm-proof', open: 'open' },
  el('summary', { text: 'Farm arithmetic \u00b7 worked examples and a sample plan' }),
  el('div', { class: 'farm-proof-body' },
   el('p', { class: 'sub', text: 'Every verdict is this arithmetic at the current plan: payout minus dilution, gas and opportunity cost, over setup + weekly hours. Net $/h decides: farm now \u2265 $2/h, thin $0.25\u20132/h, skip below.' }),
   picks.map(proofRow),
   el('div', { class: 'proof-sample' },
-  el('h3', { text: 'Sample farm plan \u00b7 ' + sample.name + ' (steps 1\u20134 of 6)' }),
+  el('h3', { text: 'Sample farm plan \u00b7 ' + sample.name + ' (steps 1\u20136 of 6)' }),
   el('ol', { class: 'steps' }, steps.map(function (st) {
    return el('li', null, el('div', null, bt(st.a ), el('span', { class: 'cost', text: st.c })));
   }))
@@ -722,11 +734,14 @@ function boardTbl(list) {
    r.name_excluded ? el('span', { class: 'pill', text: 'backfill' }) : null
    )
   ),
-  el('span', { class: 'sub', text: (r.category || 'Other') + ' \u00b7 ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') + (r.chains.length > 2 ? ' +' + (r.chains.length - 2) : '') : 'unknown chain') })
+  el('span', { class: 'sub' },
+   tx((r.category || 'Other') + ' \u00b7 ' + (r.chains && r.chains.length ? r.chains.slice(0, 2).join(', ') + (r.chains.length > 2 ? ' +' + (r.chains.length - 2) : '') : 'unknown chain')),
+   (r.age_days === null || r.age_days === undefined) ? el('span', { class: 'pill nr', text: 'never ranked' }) : null
+  )
   )),
   el('td', { class: 'num', text: fmtUsd(r.tvl_usd) }),
   el('td', { class: 'num' }, el('span', { class: r.change_7d !== null && r.change_7d >= 0 ? 'pos' : 'neg', text: fmtPct(r.change_7d) })),
-  el('td', { class: 'num', text: fmtAge(r.age_days) }),
+  el('td', { class: 'num' }, el('span', { class: (r.age_days === null || r.age_days === undefined) ? 'neverage' : null, text: (r.age_days === null || r.age_days === undefined) ? 'never' : fmtAge(r.age_days) })),
   el('td', null, el('div', { class: 'odds-cell' },
   el('span', { class: 'num odds-num', text: Math.round(r.odds * 100) + '%' }),
   el('span', { class: 'obar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(3, Math.round((r.odds / maxOdds) * 100)) + '%' }))
@@ -1039,7 +1054,9 @@ function render() {
  if (state.status === 'live') {
  shell.appendChild(liveTbl());
  } else {
- var list = sortRows(rows());
+  var nr = nrStrip();
+  if (nr) shell.appendChild(nr);
+  var list = sortRows(rows());
  if (state.cover) list = list.slice(0, 5);
  shell.appendChild(list.length === 0 ? emptyBox() : boardTbl(list));
  shell.appendChild(footnote(aud));
