@@ -126,7 +126,8 @@ function termsOf(r) {
  return { odds: r.odds, scoreZ: 0, contributions: r.odds_contributions || [] };
  }
  var z = partZ(r, function () { return true; });
- return { odds: expit(spec.platt_a * z + spec.platt_b), scoreZ: z, contributions: r.odds_contributions || [] };
+ var ab = (spec.cat_platt && spec.cat_platt[r.category || 'Other']) || { a: spec.platt_a, b: spec.platt_b };
+ return { odds: expit(ab.a * z + ab.b), scoreZ: z, contributions: r.odds_contributions || [] };
 }
 function curveV(tvl) {
  var slope = (DATA.curve && DATA.curve.slope !== undefined) ? DATA.curve.slope : (S.slope === undefined ? -0.25 : S.slope);
@@ -265,7 +266,7 @@ function audit() {
 var ABL = { size: ['log10_tvl', 'cat_resid'], growth: ['change_7d_clip'], age: ['age_k_days', 'age_missing'] };
 function ablVal(r, group, alone) {
  var z = partZ(r, function (n) { return ABL[group].indexOf(n) >= 0 ? alone : !alone; });
- return z === null ? r.implied_value_usd : Math.max(1, Math.round(curveV(r.tvl_usd) * expit(DATA.odds_model.platt_a * z + DATA.odds_model.platt_b)));
+ return z === null ? r.implied_value_usd : Math.max(1, Math.round(curveV(r.tvl_usd) * expit((function (s, r) { var ab = (s.cat_platt && s.cat_platt[r.category || 'Other']) || { a: s.platt_a, b: s.platt_b }; return ab.a * z + ab.b; })(DATA.odds_model, r))));
 }
 function rHash() {
  var hash = window.location.hash.replace(/^#/, '');

@@ -106,6 +106,9 @@ process.stdout.write(
     cv.kept_terms.map((k, f) => `  fold ${f} [${k.length}]: ${k.join(', ') || '(none)'}`).join('\n') +
     `\n[BLEND fitted-weight]:    AUC ${cv.blend_auc.toFixed(4)} / Brier ${cv.blend_brier.toFixed(4)}\n` +
     `[LOGISTIC only]:          AUC ${cv.logistic_auc.toFixed(4)} / Brier ${cv.logistic_brier.toFixed(4)}\n` +
+    `[CALIBRATION]:            ${cv.calibration} (${cv.cat_map_count} category maps)\n` +
+    `[POOLED Platt Brier]:     ${cv.pooled_brier.toFixed(4)}\n` +
+    `[NESTED per-cat honest]:  AUC ${cv.nested_auc.toFixed(4)} / Brier ${cv.nested_brier.toFixed(4)}\n` +
     `WINNER: ${cv.selector}\n` +
     `FINAL HELD-OUT POOLED AUC   ${radar.stats.odds_auc.toFixed(4)}\n` +
     `FINAL HELD-OUT POOLED BRIER ${radar.stats.odds_brier.toFixed(4)}\n`,

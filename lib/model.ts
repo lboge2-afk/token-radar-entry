@@ -117,7 +117,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-5';
+export const MODEL_VERSION = 'radar-6';
 
 /** How many rows the board carries at least: inside the gate's 100..4000, above the watchlist's 40. */
 export const BOARD_MIN_ROWS = 200;
@@ -287,6 +287,10 @@ export interface OddsModelSpec {
   blend_weight: number;
   platt_a: number;
   platt_b: number;
+  /** Per-category Platt maps (radar-6): category -> {a,b}; categories below the support floor fall back to platt_a/b. */
+  cat_platt: { [category: string]: { a: number; b: number } };
+  /** Which calibration the shipped odds use: 'per_category_platt' (radar-6) or 'pooled_platt'. */
+  calibration: string;
   logit_clip: number;
   cat_median_log_tvl: { [category: string]: number };
   cat_median_change_7d: { [category: string]: number };
@@ -372,6 +376,11 @@ export interface FitStats {
   loo_spearman: number;
   odds_auc: number;
   odds_brier: number;
+  odds_pooled_brier: number;
+  odds_nested_brier: number;
+  odds_nested_auc: number;
+  odds_cat_map_count: number;
+  odds_calibration: string;
   odds_auc_folds: number[];
   odds_brier_folds: number[];
   odds_base_rate: number;
@@ -417,6 +426,11 @@ export interface RadarData {
   /** The launch-odds fit's held-out reads: the shipped arm's plus both arms' raw pooled AUC. */
   odds_cv: {
     selector: string;
+    calibration: string;
+    pooled_brier: number;
+    nested_brier: number;
+    nested_auc: number;
+    cat_map_count: number;
     logistic_auc: number;
     blend_auc: number;
     logistic_brier: number;
@@ -1571,6 +1585,62 @@ function fitPlatt(z: number[], y: number[]): { a: number; b: number } {
   return { a, b };
 }
 
+/**
+ * Per-category Platt calibration (radar-6). Production maps: one (a,b) per category fit on that
+ * category's completed out-of-fold scores - the same OOF-pool convention the pooled map uses;
+ * categories under the support floor share the pooled map. Nested read (the honest CV number):
+ * inside each qualifying category its own OOF rows are dealt into five parts with a seeded
+ * mulberry32 shuffle and each part is calibrated by a map fit on the other four, so no row
+ * calibrates itself. Deterministic: same input, same maps, same nested read.
+ */
+const CAT_PLATT_MIN_ROWS = 30;
+const CAT_PLATT_MIN_CLASS = 5;
+
+function perCategoryPlatt(
+  oof: number[],
+  labels: number[],
+  protocols: SnapshotProtocol[],
+): { maps: Map<string, { a: number; b: number }>; pooled: { a: number; b: number }; nested: number[]; mapCount: number } {
+  const pooled = fitPlatt(oof, labels);
+  const maps = new Map<string, { a: number; b: number }>();
+  const nested = new Array<number>(protocols.length).fill(0.5);
+  const buckets = new Map<string, number[]>();
+  for (let i = 0; i < protocols.length; i++) {
+    const c = protocols[i]!.category ?? 'Other';
+    const b = buckets.get(c);
+    if (b === undefined) buckets.set(c, [i]);
+    else b.push(i);
+  }
+  for (const [c, idx] of buckets) {
+    const pos = idx.reduce((s, i) => s + labels[i]!, 0);
+    const neg = idx.length - pos;
+    if (idx.length >= CAT_PLATT_MIN_ROWS && pos >= CAT_PLATT_MIN_CLASS && neg >= CAT_PLATT_MIN_CLASS) {
+      maps.set(c, fitPlatt(idx.map((i) => oof[i]!), idx.map((i) => labels[i]!)));
+      const rng = mulberry32(0xca17a ^ idx.length);
+      const order = idx.slice();
+      for (let i = order.length - 1; i > 0; i--) {
+        const j = Math.floor(rng() * (i + 1));
+        const t = order[i]!;
+        order[i] = order[j]!;
+        order[j] = t;
+      }
+      const part = Math.max(1, Math.ceil(order.length / 5));
+      for (let s = 0; s < 5; s++) {
+        const lo = s * part;
+        const hi = Math.min(order.length, (s + 1) * part);
+        const te = order.slice(lo, hi);
+        const tr = order.filter((_, k) => k < lo || k >= hi);
+        if (te.length === 0 || tr.length === 0) continue;
+        const ab = fitPlatt(tr.map((i) => oof[i]!), tr.map((i) => labels[i]!));
+        for (const i of te) nested[i] = plattApply(ab.a, ab.b, oof[i]!);
+      }
+    } else {
+      for (const i of idx) nested[i] = plattApply(pooled.a, pooled.b, oof[i]!);
+    }
+  }
+  return { maps, pooled, nested, mapCount: maps.size };
+}
+
 /** AUC by pairwise concordance of positives over negatives: 1 is a perfect separator, 0.5 a coin flip. */
 function aucOf(scores: number[], labels: number[]): number {
   let concordant = 0;
@@ -1721,6 +1791,10 @@ export class OddsModel {
     folds: OddsFold[];
     auc: number;
     brier: number;
+    pooledBrier: number;
+    nestedBrier: number;
+    nestedAuc: number;
+    catMapCount: number;
     baseRate: number;
     selector: string;
     logisticAuc: number;
@@ -1773,6 +1847,15 @@ export class OddsModel {
     const platt = useBlend ? cv.plattBlend : cv.plattLog;
     const nested = useBlend ? cv.nestedBlend : cv.nestedLog;
     const folds = useBlend ? cv.foldsBlend : cv.foldsLog;
+    // radar-6: per-category Platt maps on the winner arm's OOF pool; the pooled map stays as the
+    // fallback for categories under the support floor. The honest nested read calibrates inside
+    // each category with maps fit on the category's other rows.
+    const catCal = perCategoryPlatt(raw, labels, protocols);
+    const calOf = (i: number): number => {
+      const ab = catCal.maps.get(protocols[i]!.category ?? 'Other') ?? platt;
+      return plattApply(ab.a, ab.b, raw[i]!);
+    };
+    const pooledBrier = round4(brierOf(raw.map((z) => plattApply(platt.a, platt.b, z)), labels));
     this.spec = {
       features: oddsFeatureNames(categories),
       scaler_mu: scalerMu,
@@ -1787,15 +1870,21 @@ export class OddsModel {
       blend_weight: wL / (wL + wG),
       platt_a: platt.a,
       platt_b: platt.b,
+      cat_platt: Object.fromEntries([...catCal.maps.entries()].map(([c, ab]) => [c, { a: round4(ab.a), b: round4(ab.b) }])),
+      calibration: 'per_category_platt',
       logit_clip: model.odds_logit_clip,
       cat_median_log_tvl: Object.fromEntries(catMedian),
       cat_median_change_7d: Object.fromEntries(catChange),
     };
     this.cv = {
-      nested,
+      nested: catCal.nested,
       folds,
       auc: round4(aucOf(raw, labels)),
-      brier: round4(brierOf(raw.map((z) => plattApply(platt.a, platt.b, z)), labels)),
+      brier: round4(brierOf(raw.map((_, i) => calOf(i)), labels)),
+      pooledBrier,
+      nestedBrier: round4(brierOf(catCal.nested, labels)),
+      nestedAuc: round4(aucOf(catCal.nested, labels)),
+      catMapCount: catCal.mapCount,
       baseRate: round4(mean(labels)),
       selector: cv.selector,
       logisticAuc: cv.logisticAuc,
@@ -1822,7 +1911,8 @@ export class OddsModel {
       .map((feature, j) => ({ feature, contribution: ((x[j]! - spec.scaler_mu[j]!) / spec.scaler_sd[j]!) * spec.weights[j]!, value: x[j]! }))
       .sort((a, b) => Math.abs(b.contribution) - Math.abs(a.contribution))
       .map((c) => ({ feature: c.feature, contribution: round4(c.contribution), value: round4(c.value) }));
-    return { odds: plattApply(spec.platt_a, spec.platt_b, z), scoreZ: round4(z), contributions };
+    const pl = spec.cat_platt[p.category ?? 'Other'] ?? { a: spec.platt_a, b: spec.platt_b };
+    return { odds: plattApply(pl.a, pl.b, z), scoreZ: round4(z), contributions };
   }
 }
 
@@ -2377,6 +2467,11 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     loo_spearman: round4(loo),
     odds_auc: radarOdds.cv.auc,
     odds_brier: radarOdds.cv.brier,
+    odds_pooled_brier: radarOdds.cv.pooledBrier,
+    odds_nested_brier: radarOdds.cv.nestedBrier,
+    odds_nested_auc: radarOdds.cv.nestedAuc,
+    odds_cat_map_count: radarOdds.cv.catMapCount,
+    odds_calibration: radarOdds.spec.calibration,
     odds_auc_folds: radarOdds.cv.folds.map((f) => f.auc),
     odds_brier_folds: radarOdds.cv.folds.map((f) => f.brier),
     odds_base_rate: radarOdds.cv.baseRate,
@@ -2411,6 +2506,11 @@ export function buildRadar(snapshot: Snapshot, model: ModelConstants = MODEL): {
     odds_model: radarOdds.spec,
     odds_cv: {
       selector: radarOdds.cv.selector,
+      calibration: radarOdds.spec.calibration,
+      pooled_brier: radarOdds.cv.pooledBrier,
+      nested_brier: radarOdds.cv.nestedBrier,
+      nested_auc: radarOdds.cv.nestedAuc,
+      cat_map_count: radarOdds.cv.catMapCount,
       logistic_auc: radarOdds.cv.logisticAuc,
       blend_auc: radarOdds.cv.blendAuc,
       logistic_brier: radarOdds.cv.logisticBrier,
