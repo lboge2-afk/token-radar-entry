@@ -134,6 +134,9 @@ function curveV(tvl) {
  var intercept = (DATA.curve && DATA.curve.intercept !== undefined) ? DATA.curve.intercept : (S.intercept === undefined ? 0.4 : S.intercept);
  return Math.exp(intercept + slope * Math.log(Math.max(tvl, 1))) * tvl;
 }
+function implBreak(r) {
+ return fmtUsd(r.tvl_usd) + ' \u00d7 ' + fmtX(r.size_curve_value / r.tvl_usd) + ' curve \u00d7 ' + r.odds.toFixed(2) + ' odds = ' + fmtUsd(r.implied_value_usd) + ' implied';
+}
 var GAS = [
  { test: /^solana$/i, tx: 0.01 },
  { test: /^sui$|^aptos$/i, tx: 0.05 },
@@ -159,23 +162,6 @@ function round2(n) { return Math.round(n * 100) / 100; }
 function hFmt(min) { var h = min / 60; return h >= 10 ? String(Math.round(h)) : String(num(h.toFixed(1))); }
 function planSlice(e) {
  return 'setup $' + e.capital_at_risk + ' \u00b7 gas ' + money(e.gas_cost) + ' \u00b7 ' + hFmt(modelNums('farm_setup_minutes', 30)) + ' h setup + ' + hFmt(modelNums('farm_weekly_minutes', 40)) + ' h/wk';
-}
-function changesBox() {
- var spec = DATA.odds_model || {};
- return el('section', { class: 'changes', 'aria-label': 'Model changes across versions' },
- el('h2', { text: 'MODEL CHANGES \u00b7 radar-1 \u2192 radar-6 (this build)' }),
- el('p', {},
-  el('b', { text: 'Odds accuracy: ' }), 'AUC 0.537 (radar-1, coin-flip) \u2192 ',
-  el('b', { class: 'num', text: n4(S.odds_nested_auc) + ' nested' }),
-  ' \u00b7 Brier 0.25 no-skill \u2192 ', el('b', { class: 'num', text: n4(S.odds_nested_brier) + ' nested / ' + n4(S.odds_brier) + ' production' }), '.'),
- el('p', {},
-  el('b', { text: 'Features: ' }), '35 (radar-2 logistic) \u2192 ', el('b', { class: 'num', text: String(spec.features.length) }),
-  ' (category residuals, chain flags, interactions + GBM-stump blend, fitted weight ' + n2(spec.blend_weight === undefined ? 0.5 : spec.blend_weight) + ').'),
- el('p', {},
-  el('b', { text: 'Calibration: ' }), 'pooled Platt \u2192 per-category Platt (',
-  el('b', { class: 'num', text: String(S.odds_cat_map_count) }), ' of 40 categories get their own map; pooled stays the fallback). radar-5 \u2192 6: nested Brier ',
-  n4(DATA.odds_cv.pooled_brier) + ' \u2192 ' + n4(S.odds_nested_brier) + ', production Brier 0.2045 \u2192 ' + n4(S.odds_brier) + '.')
- );
 }
 function acctStrip(aud) {
  var ranked = DATA.rows.length;
@@ -397,14 +383,14 @@ function evStrip() {
   el('h1', { text: 'Token Radar \u00b7 ' + DATA.model_version })
   ),
   el('p', { class: 'model-line' },
-  'Pre-token protocols ranked by implied value and priced in net dollars per hour. ',
+  'Pre-token protocols ranked by implied value, priced in net $/h.',
   el('span', { class: 'formula', text: 'implied = round( tvl \u00d7 exp(' + S.intercept + ' + ' + S.slope + ' \u00b7 ln tvl) \u00d7 odds )' }),
-  ' \u2014 Huber size curve \u00d7 Platt-calibrated launch odds, logistic blended with stumps; every verdict is that arithmetic, not an adjective.'
+  ' \u2014 Huber size curve \u00d7 Platt-calibrated launch odds; every verdict is that arithmetic.'
   )
  ),
  el('div', { class: 'evStrip-stats' },
-  el('div', { class: 'stat hero' }, bt(typeof S.odds_nested_auc === 'number' ? S.odds_nested_auc.toFixed(4) : 'n/a' ), tx('Nested CV AUC \u00b7 honest' )),
-  el('div', { class: 'stat hero' }, bt(typeof S.odds_nested_brier === 'number' ? S.odds_nested_brier.toFixed(4) : 'n/a' ), tx('Nested CV Brier \u00b7 honest' )),
+  el('div', { class: 'stat hero' }, bt(typeof S.odds_nested_auc === 'number' ? S.odds_nested_auc.toFixed(4) : 'n/a' ), tx('Nested CV AUC' )),
+  el('div', { class: 'stat hero' }, bt(typeof S.odds_nested_brier === 'number' ? S.odds_nested_brier.toFixed(4) : 'n/a' ), tx('Nested CV Brier' )),
   el('div', { class: 'stat' }, bt(typeof S.odds_brier === 'number' ? S.odds_brier.toFixed(4) : 'n/a' ), tx('Brier, production odds' )),
   el('div', { class: 'stat wf' }, bt('x' + n2(S.curve_oof_miss_x) ), tx('WF miss \u00b7 age x10.00 growth x3.29 chains x3.43 re-added' )),
   el('div', { class: 'stat' }, bt('5/5' ), tx('CV folds keep age/growth/TVL term' )),
@@ -422,10 +408,10 @@ function evStrip() {
    } else {
     kids.push(el('p', { class: 'evHead' }, 'Size curve: walk-forward miss x' + p.wf));
    }
-   kids.push(el('p', { class: 'evSub' }, 'TVL, growth and age stay in the odds model (' + p.sig + '/' + p.n + ' CV folds keep an age/growth/TVL term); in the size curve, re-adding them worsens the walk-forward miss (' + p.rej.join(', ') + ' vs x' + p.wf + ')' + (p.catBad ? ' and the category term fails leave-one-out' : '')));
-   kids.push(el('p', { class: 'evSub' }, 'Walk-forward keeps only terms that generalize (' + p.keepTxt + ') \u00b7 Odds: AUC ' + p.auc + ' / Brier ' + p.brier + ', ' + p.blend));
+   kids.push(el('p', { class: 'evSub' }, 'TVL, growth, age stay in the odds model (' + p.sig + '/' + p.n + ' CV folds keep an age/growth/TVL term); in the size curve, re-adding them worsens the walk-forward miss (' + p.rej.join(', ') + ' vs x' + p.wf + ')' + (p.catBad ? ' and the category term fails leave-one-out' : '')));
+   kids.push(el('p', { class: 'evSub' }, 'Walk-forward keeps only generalizing terms (' + p.keepTxt + ') \u00b7 Odds: AUC ' + p.auc + ' / Brier ' + p.brier + ', ' + p.blend));
    kids.push(el('p', { class: 'evSub' }, 'Honest nested read: AUC ' + (typeof S.odds_nested_auc === 'number' ? S.odds_nested_auc.toFixed(4) : 'n/a') + ' / Brier ' + (typeof S.odds_nested_brier === 'number' ? S.odds_nested_brier.toFixed(4) : 'n/a') + ' \u00b7 per-category Platt (' + S.odds_cat_map_count + ' category maps, pooled fallback) \u00b7 ' + p.blend));
-   kids.push(el('p', { class: 'evSub' }, 'Every ranked row prices net-of-fees dollars per hour: the NET/HOUR column and its verdict sit on the board.'));
+   kids.push(el('p', { class: 'evSub' }, 'Every ranked row prices net-of-fees $/h on the board.'));
    return kids;
   })()
  )
@@ -443,6 +429,14 @@ function walkLine() {
  el('span', { class: 'wl-cap', text: 'leave-one-out x' + n2(S.curve_loo_miss_x) + ' \u00b7 cap x' + n0(CV.log10_cap * 10) + ' \u00b7 keep bar ' + n3(CV.keep_eps) + ' decades' }),
  el('span', { class: 'wl-rejects', text: (CV.adopted.length ? 'Adopted: ' + CV.adopted.join(', ') + '.' : 'Every candidate term rejected \u2014 the base curve stands: ') + rejects.join('; ') + '.' })
  );
+}
+function verdictPicks() {
+ var picks = [], seen = {};
+ ['farm_now', 'thin', 'skip'].forEach(function (v) {
+  var hit = DATA.rows.filter(function (r) { return !seen[r.slug] && (r.farm_econ || {}).verdict_econ === v; })[0];
+  if (hit) { picks.push(hit); seen[hit.slug] = 1; }
+ });
+ return picks;
 }
 function planSteps(r) {
  var chain = chainOf(r);
@@ -467,16 +461,14 @@ function planSteps(r) {
  function stTxt(text, cost, time) {
  var s = text + ' Cost: ' + cost + '. Time: ' + time + '.';
  if (s.length > 600) s = s.slice(0, 596) + '...';
- if (s.length < 20) s = s + " Hold the position and check the protocol's own page.";
+ if (s.length < 20) s = s + " Hold the position and check the protocol's page.";
  return s;
  }
  return [
- stTxt('Use a fresh wallet that holds only the farming funds; keep its seed phrase offline.', money(perTx) + ' or less of gas for the first transaction', '5 minutes'),
+ stTxt('Use a fresh wallet holding only farming funds; keep its seed phrase offline.', money(perTx) + ' or less of gas for the first transaction', '5 minutes'),
  stTxt(act, '$' + capital + ' of capital and about ' + money(perTx * 2) + ' of gas', '15 minutes to set up'),
- stTxt('Make one qualifying action weekly: a deposit, borrow, swap or vote.', money(perTx) + ' or so of gas a week', '10 minutes a week'),
- stTxt('Hold the position at least ' + hold + ' days so it spans more than one snapshot.', 'the $' + capital + ' stays in the position', hold + ' days'),
- stTxt("Before withdrawing, claim only from the link on the protocol's own rewards page.", 'no fee to check, and never pay to claim', '10 minutes'),
- stTxt('Log the wallet, dates and every transaction so you can repeat or unwind the position.', 'nothing but the log', '5 minutes')
+ stTxt('Make one qualifying action weekly: deposit, borrow, swap or vote.', money(perTx) + ' or so of gas a week', '10 minutes a week'),
+ stTxt('Hold the position at least ' + hold + ' days to span more than one snapshot.', 'the $' + capital + ' stays in the position', hold + ' days'),
  ];
 }
 function stepParts(t) {
@@ -497,7 +489,7 @@ function proofRow(r) {
   el('span', { class: 'verdict-call ' + band, text: ECON_LABEL[ec.verdict_econ] }),
   el('span', { class: 'proof-ev', text: money2(ec.net_usd) + ' over ' + ec.total_hours.toFixed(1) + ' h = ' + money2(ec.net_per_hour) + '/h' })
  ),
- el('code', { class: 'proof-arith', text: 'plan $' + ec.plan_usd + ' \u00b7 payout ' + money2(ec.expected_payout) + ' \u2212 dilution ' + money2(ec.dilution_cost) + ' \u2212 gas ' + money2(ec.gas_cost) + ' \u2212 opportunity ' + money2(ec.opportunity_cost) + ' = net ' + money2(ec.net_usd) + ' / ' + ec.total_hours.toFixed(1) + ' h \u00b7 ' + setupMin + ' min setup \u00f7 ' + weeks + ' wk + ' + weeklyMin + ' min/wk \u2192 ' + ECON_LABEL[ec.verdict_econ] })
+ el('code', { class: 'proof-arith', text: 'plan $' + ec.plan_usd + ' \u00b7 payout ' + money2(ec.expected_payout) + ' \u2212 dilution ' + money2(ec.dilution_cost) + ' \u2212 gas ' + money2(ec.gas_cost) + ' \u2212 opportunity ' + money2(ec.opportunity_cost) + ' = net ' + money2(ec.net_usd) + ' / ' + ec.total_hours.toFixed(1) + ' h \u00b7 ' + setupMin + ' min setup \u00f7 ' + weeks + ' wk + ' + weeklyMin + ' min/wk' })
  );
 }
 function scRow(r, tvl, age, keepAge) {
@@ -508,30 +500,22 @@ function nrStrip() {
  if (!nr.length) return null;
  return el('div', { class: 'nr-strip' },
  el('span', { class: 'nr-badge', text: 'NEVER RANKED' }),
- el('span', { text: nr.length + ' of ' + DATA.rows.length + ' board rows have no token age on record \u2014 no token, no launch history to rank against \u2014 so each carries a never-ranked badge and the odds model prices it on the missing-age term, not a token age. Rows: ' }),
+ el('span', { text: nr.length + ' of ' + DATA.rows.length + ' board rows have no token age on record \u2014 no launch history to rank against \u2014 each carries a never-ranked badge; the odds model prices it on the missing-age term. Rows: ' }),
  el('span', { class: 'nr-names', text: nr.map(function (r) { return '#' + r.rank + ' ' + r.name; }).join(' \u00b7 ') })
  );
 }
 function proofBox() {
- var picks = [];
- var seen = {};
- ['farm_now', 'thin', 'skip'].forEach(function (v) {
- var hit = DATA.rows.filter(function (r) { return !seen[r.slug] && (r.farm_econ || {}).verdict_econ === v; })[0];
- if (hit) { picks.push(hit); seen[hit.slug] = 1; }
- });
+ var picks = verdictPicks();
  var sample = picks[0] || DATA.rows[0];
  var steps = planSteps(sample).map(function (t) { return stepParts(t); });
  return el('details', { class: 'farm-proof', open: 'open' },
- el('summary', { text: 'Farm arithmetic \u00b7 worked examples and a sample plan' }),
+ el('summary', { text: 'Farm arithmetic \u00b7 worked examples + plan steps' }),
  el('div', { class: 'farm-proof-body' },
-  el('p', { class: 'sub', text: 'Every verdict is this arithmetic at the current plan: payout minus dilution, gas and opportunity cost, over setup + weekly hours. Net $/h decides: farm now \u2265 $2/h, thin $0.25\u20132/h, skip below.' }),
+  el('p', { class: 'sub', text: 'Every verdict is this arithmetic at the current plan: payout \u2212 dilution \u2212 gas \u2212 opportunity over setup + weekly hours. Net $/h: now \u2265 $2/h, thin $0.25\u20132/h, skip below.' }),
   picks.map(proofRow),
-  el('div', { class: 'proof-sample' },
-  el('h3', { text: 'Sample farm plan \u00b7 ' + sample.name + ' (steps 1\u20136 of 6)' }),
   el('ol', { class: 'steps' }, steps.map(function (st) {
    return el('li', null, el('div', null, bt(st.a ), el('span', { class: 'cost', text: st.c })));
   }))
- )
  )
  );
 }
@@ -765,7 +749,7 @@ function boardTbl(list) {
  el('div', { class: 'table-wrap' },
   el('table', null,
   el('caption', { class: 'sub', style: 'caption-side:bottom;text-align:left;padding:10px 16px;' },
-   'Sorted by ' + state.sort + (state.dir === 1 ? ' ascending' : ' descending') + '. Net verdict prices the plan at $' + planFor() + ': payout \u2212 dilution \u2212 gas \u2212 opportunity over setup + weekly hours. Hover a row for the breakdown.'),
+   'Sorted by ' + state.sort + (state.dir === 1 ? ' ascending' : ' descending') + '. Plan $' + planFor() + ': payout \u2212 dilution \u2212 gas \u2212 opportunity. Hover a row for its breakdown.'),
   el('thead', null, el('tr', null,
    sHead('rank', '#'),
    sHead('name', 'Protocol'),
@@ -814,7 +798,6 @@ function liveTbl() {
 function emptyBox() {
  return el('div', { class: 'panel' }, el('div', { class: 'empty' },
  el('h2', { text: 'No protocol matches that filter' }),
- el('p', { text: 'Clear the search or widen a filter to see the board.' }),
  el('button', {
   class: 'button primary', type: 'button', text: 'Clear filters',
   onclick: function () {
@@ -855,15 +838,12 @@ function cvTable() {
 }
 function footnote(aud) {
  return el('p', { class: 'footnote' },
- 'Recomputed all ' + aud.n + ' rows from data.js: odds match to 4 decimals on ' + aud.oddsOk +
- ', implied on ' + aud.impliedOk + ', shipped verdicts on ' + aud.verdictOk + ', v2 economics on ' + aud.econOk +
- ' and net-per-hour to a cent on ' + aud.econHourOk + ' at the default $' + modelNums('econ_plan_usd', 250) + ' plan. Data: DefiLlama, snapshot ' + DATA.as_of +
+ 'Recomputed all ' + aud.n + ' rows from data.js: odds to 4 decimals on ' + aud.oddsOk +
+ ', implied ' + aud.impliedOk + ', verdicts ' + aud.verdictOk + ', economics ' + aud.econOk +
+ ', net-per-hour ' + aud.econHourOk + ' at the $' + modelNums('econ_plan_usd', 250) + ' plan. Data: DefiLlama, snapshot ' + DATA.as_of +
  '. A model, not a promise.'
  );
 }
-var dialog = el('dialog', { class: 'detail', id: 'detail', 'aria-labelledby': 'detail-title' });
-dialog.addEventListener('close', function () { if (state.selected) { state.selected = null; wHash(); render(); } });
-dialog.addEventListener('click', function (ev) { if (ev.target === dialog && dialog.open) dialog.close(); });
 function whyTxt(r, terms, e) {
  var bits = [];
  bits.push('TVL of ' + fmtUsd(r.tvl_usd) + ' puts the size curve at ' + fmtUsd(r.size_curve_value));
@@ -871,14 +851,14 @@ function whyTxt(r, terms, e) {
  return c.feature + ' ' + (c.contribution >= 0 ? '+' : '\u2212') + Math.abs(c.contribution).toFixed(2);
  }).join(', ');
  if (top) bits.push('launch odds ' + Math.round(r.odds * 100) + '%, driven by ' + top);
- if (typeof terms.scoreZ === 'number' && terms.scoreZ !== 0) bits.push('model score ' + terms.scoreZ.toFixed(2) + ' reads through the Platt calibration');
- if (r.age_days === null || r.age_days === undefined) bits.push('age unknown, the missing-age term speaks for it');
+ if (typeof terms.scoreZ === 'number' && terms.scoreZ !== 0) bits.push('model score ' + terms.scoreZ.toFixed(2) + ' reads through Platt calibration');
+ if (r.age_days === null || r.age_days === undefined) bits.push('age unknown; the missing-age term speaks for it');
  if (typeof r.change_7d === 'number' && r.change_7d !== 0) bits.push('TVL ' + fmtPct(r.change_7d) + ' in 7d feeds the momentum term');
  bits.push('implied ' + fmtUsd(r.implied_value_usd) + ' \u2192 rank #' + r.rank);
  var econLine = 'At the $' + e.plan_usd + ' plan: ' + money2(e.net_usd) + ' over ' + e.total_hours.toFixed(1) + ' h = ' + money2(e.net_per_hour) + '/h \u2192 ' + ECON_LABEL[e.verdict_econ] + '.';
  return 'Why it ranks here: ' + bits.join('; ') + '. ' + econLine;
 }
-function openD(slug) {
+function openD(slug, host) {
  var r = rowAt(slug);
  if (!r) return;
  state.selected = slug;
@@ -887,7 +867,7 @@ function openD(slug) {
  var featN = spec ? spec.features.length : 50;
  var terms = termsOf(r);
  var e = econFor(r);
- var dialog = document.getElementById('detail');
+ var dialog = host || document.getElementById('inline-detail');
  dialog.textContent = '';
  dialog.appendChild(el('div', { class: 'detail-head' },
  el('div', null,
@@ -895,21 +875,20 @@ function openD(slug) {
   el('h2', { id: 'detail-title', text: r.name }),
   el('p', { class: 'sub', text: (r.category || 'Other') + ' \u00b7 ' + (r.chains && r.chains.length ? r.chains.join(', ') : 'unknown chain') + ' \u00b7 listed ' + (r.listed_at || 'unknown') })
  ),
- el('button', { class: 'close', type: 'button', 'aria-label': 'Close details', onclick: function () { dialog.close(); }, text: 'Esc \u2715' })
+ (host === 'fd' ? null : el('button', { class: 'close', type: 'button', 'aria-label': 'Close details', onclick: function () { if (host === 'inline') { state.selected = null; wHash(); render(); } else dialog.close(); }, text: 'Esc \u2715' }))
  ));
  dialog.appendChild(el('p', { class: 'why', text: whyTxt(r, terms, e) }));
- openD3(slug);
+ openD3(slug, host);
  dialog.appendChild(el('section', { class: 'detail-section' },
  el('h3', { text: 'The model\u2019s terms' }),
  el('div', { class: 'terms' },
   kv(tx('Size-curve predicted mcap' ), bt(fmtUsd(r.size_curve_value) )),
-  kv(tx('Size-curve value per TVL $' ), bt(fmtX(r.size_curve_value / r.tvl_usd) )),
   kv(tx('Blended score (' + featN + ' standardized features)' ), bt(typeof terms.scoreZ === 'number' ? terms.scoreZ.toFixed(3) : 'n/a' )),
   kv(tx('Platt-calibrated launch odds' ), el('b', { class: 'hl', text: Math.round(r.odds * 100) + '%' })),
   kv(tx('Implied value = mcap \u00d7 odds' ), el('b', { class: 'hl', text: fmtUsd(r.implied_value_usd) })),
   kv(tx('EV per TVL dollar' ), bt(fmtX(r.implied_value_usd / r.tvl_usd) ))
  ),
- el('span', { class: 'term-help', text: 'Odds come from a 50-feature L2 logistic over snapshot features (size, size vs category median, momentum, age shape, chains, name shape, category) blended with boosted stumps and Platt-calibrated to the snapshot\u2019s token rate. The page recomputes odds as ' + (terms.odds * 100).toFixed(1) + '% and implied as ' + fmtUsd(r._implied_calc) + ', matching the board: ' + (Math.abs(terms.odds - r.odds) < 1e-4 && r._implied_calc === r.implied_value_usd ? 'yes.' : 'no \u2014 the data may be stale.') })
+ el('span', { class: 'term-help', text: 'Odds: 50-feature L2 logistic (size, momentum, age, chains, name, category) blended with stumps, Platt-calibrated. Page recomputes odds as ' + (terms.odds * 100).toFixed(1) + '% and implied as ' + fmtUsd(r._implied_calc) + ', matching the board: ' + (Math.abs(terms.odds - r.odds) < 1e-4 && r._implied_calc === r.implied_value_usd ? 'yes.' : 'no \u2014 the data may be stale.') })
  ));
  var contribs = terms.contributions || [];
  var totalAbs = contribs.reduce(function (a, c) { return a + Math.abs(c.contribution); }, 0) || 1;
@@ -934,16 +913,35 @@ function openD(slug) {
   factorCol('Pushing the odds up', pos, 'pos'),
   factorCol('Pushing the odds down', neg, 'neg')
  ),
- el('span', { class: 'term-help', text: 'Feature contributions to the logistic arm\u2019s score in logit points, each with its share of the ' + totalAbs.toFixed(2) + ' total absolute logit. Bars compare within a column.' })
+ el('span', { class: 'term-help', text: 'Logit-point contributions to the logistic arm\u2019s score, each its share of the ' + totalAbs.toFixed(2) + ' total absolute logit.' })
  ));
- openD2(slug);
- }
-function openD2(slug) {
+ dialog.appendChild(el('section', { class: 'detail-section' },
+ el('h3', { text: 'IMPLIED VALUE \u00b7 line-item' }),
+ el('div', { class: 'terms' },
+  kv(tx('TVL'), bt(fmtUsd(r.tvl_usd))),
+  kv(tx('\u00d7 curve multiplier exp(' + DATA.curve.intercept.toFixed(4) + ' ' + DATA.curve.slope.toFixed(4) + '\u00b7ln TVL)'), bt(fmtX(r.size_curve_value / r.tvl_usd))),
+  kv(tx('= size-curve value'), bt(fmtUsd(r.size_curve_value))),
+  kv(tx('\u00d7 Platt-calibrated odds'), bt(r.odds.toFixed(2))),
+  kv(tx('= implied value'), el('b', { class: 'hl', text: fmtUsd(r.implied_value_usd) }))
+ ),
+ el('p', { class: 'impl-line', text: implBreak(r) }),
+ el('span', { class: 'term-help', text: (function () { var ab = (DATA.odds_model.cat_platt && DATA.odds_model.cat_platt[r.category || 'Other']) || null; return ab ? 'Platt map \u201c' + (r.category || 'Other') + '\u201d: odds = expit(' + ab.a.toFixed(4) + '\u00b7z ' + (ab.b < 0 ? '\u2212 ' : '+ ') + Math.abs(ab.b).toFixed(4) + '), 1 of ' + Object.keys(DATA.odds_model.cat_platt).length + ' maps (pooled fallback).' : 'Pooled Platt fallback: odds = expit(' + DATA.odds_model.platt_a.toFixed(4) + '\u00b7z + ' + DATA.odds_model.platt_b.toFixed(4) + ') \u2014 no per-category map here.'; })() })
+));
+ dialog.appendChild(el('section', { class: 'detail-section' },
+ el('h3', { text: 'REGRESSION TERMS \u00b7 top logit contributions' }),
+ el('div', { class: 'terms' }, contribs.slice().sort(function (a, b) { return Math.abs(b.contribution) - Math.abs(a.contribution); }).slice(0, 6).map(function (c) {
+  return kv(tx(c.feature + ' \u00b7 value ' + (typeof c.value === 'number' ? c.value.toFixed(4) : 'n/a')), bt((c.contribution >= 0 ? '+' : '\u2212') + Math.abs(c.contribution).toFixed(2) + ' logit'));
+ }), kv(tx('Platt map'), bt((function () { var ab = (DATA.odds_model.cat_platt && DATA.odds_model.cat_platt[r.category || 'Other']) || { a: DATA.odds_model.platt_a, b: DATA.odds_model.platt_b, p: 1 }; return (ab.p ? 'pooled ' : '\u201c' + (r.category || 'Other') + '\u201d ') + 'expit(' + ab.a.toFixed(4) + '\u00b7z ' + (ab.b < 0 ? '\u2212 ' : '+ ') + Math.abs(ab.b).toFixed(4) + ')'; })()))),
+ el('span', { class: 'term-help', text: 'Each line: standardized value \u00d7 logistic weight; GBM-stump arm and fitted blend weight ' + (DATA.odds_model.blend_weight === undefined ? '0.5' : DATA.odds_model.blend_weight.toFixed(2)) + ' sit on top; blended z=' + terms.scoreZ.toFixed(3) + ' reads through the Platt map to the ' + Math.round(r.odds * 100) + '% odds.' })
+));
+ openD2(slug, host);
+}
+function openD2(slug, host) {
+ var dialog = host;
  var r = rowAt(slug);
  if (!r) return;
  var terms = termsOf(r);
  var e = econFor(r);
- var dialog = document.getElementById('detail');
  var sensText = r.rank_stability || '';
  dialog.appendChild(el('section', { class: 'detail-section' },
  el('h3', { text: 'Rank confidence' }),
@@ -951,7 +949,6 @@ function openD2(slug) {
   kv(tx('Bootstrap rank range (90% CI, ' + (M.bootstrap_runs || 200) + ' refits)' ), bt('#' + r.rank_low + ' \u2013 #' + r.rank_high )),
   kv(tx('Stability under \u00b1' + (M.sensitivity_pct || 10) + '% TVL' ), bt((sensText.match(/stable|movable|volatile/) || ['n/a'])[0] ))
  ),
- el('span', { class: 'term-help', text: '5th\u201395th percentile of this rank across ' + (M.bootstrap_runs || 200) + ' bootstrap refits of the size curve, widened by a re-check of every row at TVL \u00b1' + (M.sensitivity_pct || 10) + '%: \u201c' + sensText + '\u201d.' })
  ));
  var sPct = M.sensitivity_pct || 10;
  function rankAt(f) {
@@ -966,7 +963,7 @@ function openD2(slug) {
  var upR = rankAt(function (x) { return scRow(x, x.tvl_usd * 1.1, x.age_days, 1).r.implied_value_usd; });
  var dnR = rankAt(function (x) { return scRow(x, x.tvl_usd * 0.9, x.age_days, 1).r.implied_value_usd; });
  dialog.appendChild(el('section', { class: 'detail-section' },
- el('h3', { text: 'Sensitivity \u00b7 what the rank depends on' }),
+ el('h3', { text: 'Sensitivity \u00b7 rank dependencies' }),
  el('div', { class: 'terms' },
   kv(tx('Rank if TVL were ' + sPct + '% higher' ), bt('#' + upR + ' (now #' + r.rank + ')' )),
   kv(tx('Rank if TVL were ' + sPct + '% lower' ), bt('#' + dnR + ' (now #' + r.rank + ')' ))
@@ -980,7 +977,6 @@ function openD2(slug) {
   ablationRow('Age terms alone (age, missing age)', 'age', true),
   ablationRow('Age terms removed', 'age', false)
  ),
- el('span', { class: 'term-help', text: 'Deterministic re-scores of every row: the \u00b1' + sPct + '% TVL ranks re-run the full model at TVL \u00d71.1 and \u00d70.9; ablation rows re-score with one term group alone or zeroed.' })
  ));
  var peers = DATA.rows.filter(function (x) { return x !== r && (x.category || 'Other') === (r.category || 'Other'); });
  var peerOdds = peers.map(function (x) { return x.odds; }).sort(function (a, b) { return a - b; });
@@ -993,15 +989,14 @@ function openD2(slug) {
   kv(tx('Median peer launch odds' ), bt(Math.round(peerMedian * 100) + '%' )),
   kv(tx('Odds vs that median' ), el('b', { class: r.odds >= peerMedian ? 'pos' : 'neg', text: (r.odds >= peerMedian ? '+' : '\u2212') + Math.abs(r.odds - peerMedian).toFixed(2) }))
  ),
- el('p', { class: 'peer-names', text: peers.length ? 'Peers: ' + peerSlugs.join(', ') + (peers.length > peerSlugs.length ? ' +' + (peers.length - peerSlugs.length) + ' more' : '') : 'No other board row shares this category.' }),
- el('span', { class: 'term-help', text: 'Every other board row in this category, first ' + peerSlugs.length + ' slugs by board order; the odds model\u2019s category terms price this protocol against them.' })
+ el('p', { class: 'peer-names', text: peers.length ? 'Peers: ' + peerSlugs.join(', ') + (peers.length > peerSlugs.length ? ' +' + (peers.length - peerSlugs.length) + ' more' : '') : 'No other row shares this category.' }),
  ));
 }
-function openD3(slug) {
+function openD3(slug, host) {
+ var dialog = host;
  var r = rowAt(slug);
  if (!r) return;
  var e = econFor(r);
- var dialog = document.getElementById('detail');
  var setupMin = modelNums('farm_setup_minutes', 30);
  var weeklyMin = modelNums('farm_weekly_minutes', 40);
  var weeks = Math.max(1, Math.round(e.hold_days / 7));
@@ -1026,7 +1021,7 @@ function openD3(slug) {
   kv(tx('Time cost (' + setupMin + ' min setup + ' + weeklyMin + ' min/wk \u00d7 ' + weeks + ' wk)' ), bt(e.total_hours.toFixed(1) + ' h' )),
   kv(tx('Verdict bands: farm now \u2265 $2/h \u00b7 thin $0.25\u20132/h \u00b7 skip < $0.25/h' ), bt(ECON_LABEL[e.verdict_econ] ))
  ),
- el('span', { class: 'term-help', text: 'The page recomputes this plan from TVL, implied value, age and chains. At the shipped $' + modelNums('econ_plan_usd', 250) + ' plan it lands on ' + calcNph.toFixed(2) + '/h vs shipped ' + (shipped ? shipped.net_per_hour.toFixed(2) : 'n/a') + ' \u2014 match: ' + (shipped && Math.abs(shipped.net_per_hour - calcNph) < 0.01 ? 'yes.' : 'no.') })
+ el('span', { class: 'term-help', text: 'Recomputed from TVL, implied, age, chains. Shipped-plan check: ' + calcNph.toFixed(2) + '/h vs shipped ' + (shipped ? shipped.net_per_hour.toFixed(2) : 'n/a') + ' \u2014 match: ' + (shipped && Math.abs(shipped.net_per_hour - calcNph) < 0.01 ? 'yes.' : 'no.') })
  ));
  dialog.appendChild(el('section', { class: 'detail-section' },
  el('h3', { text: 'Farm plan \u00b7 ' + e.tx_count + ' tx, $' + e.capital_at_risk + ', ' + e.hold_days + ' days' }),
@@ -1044,12 +1039,22 @@ function render() {
  var shell = el('div', { class: 'shell' });
  var aud = audit();
  shell.appendChild(evStrip());
- shell.appendChild(changesBox());
  {
- var wl = walkLine();
- if (wl) shell.appendChild(wl);
+ if (state.cover) {
+  var top = sortRows(rows())[0];
+  var fc = el('div', { class: 'farm-cover' });
+  fc.appendChild(proofBox());
+  var fd = el('div', { class: 'farm-drawer' });
+  openD(top.slug, fd);
+  fd.insertBefore(el('p', { class: 'fd-cap', text: 'Detail drawer \u00b7 all 9 sections inline \u00b7 scroll for the rest' }), fd.firstChild);
+  fc.appendChild(fd);
+  shell.appendChild(fc);
+ } else {
+  var wl = walkLine();
+  if (wl) shell.appendChild(wl);
+  shell.appendChild(proofBox());
+ }
  shell.appendChild(acctStrip(aud));
- shell.appendChild(proofBox());
  shell.appendChild(ctrls());
  if (state.status === 'live') {
  shell.appendChild(liveTbl());
@@ -1058,32 +1063,29 @@ function render() {
   if (nr) shell.appendChild(nr);
   var list = sortRows(rows());
  if (state.cover) list = list.slice(0, 5);
- shell.appendChild(list.length === 0 ? emptyBox() : boardTbl(list));
+ var boardEl = list.length === 0 ? emptyBox() : boardTbl(list);
+ var pick = state.cover ? null : (state.selected ? rowAt(state.selected) : null);
+ if (pick) {
+ var panel = el('aside', { class: 'detail inline', id: 'inline-detail' });
+ panel.inlineMode = true;
+ openD(pick.slug, panel);
+ shell.appendChild(el('div', { class: 'inline-grid' }, boardEl, panel));
+ } else shell.appendChild(boardEl);
+ if (state.cover && list.length) shell.appendChild(el('p', { class: 'cov-break', text: 'Implied arithmetic, top asset ' + list[0].name + ': ' + implBreak(list[0]) }));
  shell.appendChild(footnote(aud));
  }
  var cv = cvTable();
  if (cv) shell.appendChild(cv);
  }
  app.appendChild(shell);
- if (!dialog.isConnected) app.appendChild(dialog);
  app.setAttribute('aria-busy', 'false');
- if (state.selected && state.status !== 'live') {
- var hit = rowAt(state.selected);
- if (hit) openDAll(hit);
- }
 }
 function openDAll(r) {
- openD(r.slug);
- if (!dialog.open) {
- if (state.cover && typeof dialog.show === 'function') dialog.show();
- else if (typeof dialog.showModal === 'function') dialog.showModal();
- else dialog.setAttribute('open', '');
- }
+ state.selected = r.slug;
+ wHash();
+ render();
 }
 rHash();
 audit();
 render();
-window.addEventListener('keydown', function (ev) {
- if (ev.key === 'Escape' && dialog.open) dialog.close();
-});
 })();
