@@ -1032,7 +1032,13 @@ function openD3(slug, host) {
  ));
 }
 function rowAt(s) { return DATA.rows.filter(function (x) { return x.slug === s; })[0]; }
+var cvVars = { '--s1': '2px', '--s2': '4px', '--s3': '8px', '--s4': '8px', '--s5': '10px', '--s6': '12px', '--s7': '18px' };
+function coverVars(on) {
+ var st = document.documentElement.style;
+ for (var k in cvVars) st.setProperty(k, on ? cvVars[k] : '');
+}
 function render() {
+ coverVars(state.cover);
  tipHide();
  document.body.classList.toggle('cover', state.cover);
  app.textContent = '';
@@ -1062,7 +1068,7 @@ function render() {
   var nr = nrStrip();
   if (nr) shell.appendChild(nr);
   var list = sortRows(rows());
- if (state.cover) list = list.slice(0, 5);
+ if (state.cover) list = list.slice(0, 3);
  var boardEl = list.length === 0 ? emptyBox() : boardTbl(list);
  var pick = state.cover ? null : (state.selected ? rowAt(state.selected) : null);
  if (pick) {
